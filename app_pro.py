@@ -1,5 +1,7 @@
 """SAJID ICT PRO - live gold dashboard with macro tiles, news and calendar (Streamlit)."""
+import base64
 import io
+import os
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 
@@ -16,7 +18,25 @@ try:
 except Exception:  # library missing -> fall back to yfinance
     dk = None
 
-st.set_page_config(page_title="SAJID ICT PRO", layout="wide", initial_sidebar_state="collapsed")
+_HERE = os.path.dirname(os.path.abspath(__file__))
+LOGO = next((os.path.join(_HERE, f) for f in ["logo.png", "logo.jpg", "logo.jpeg", "logo.PNG", "logo.JPG", "logo.JPEG"]
+             if os.path.exists(os.path.join(_HERE, f))), None)
+st.set_page_config(page_title="SAJID ICT PRO", page_icon=LOGO or "🟡", layout="wide",
+                   initial_sidebar_state="collapsed")
+
+
+def logo_html(size=34):
+    if not LOGO:
+        return ""
+    try:
+        with open(LOGO, "rb") as fh:
+            b64 = base64.b64encode(fh.read()).decode()
+        mime = "png" if LOGO.lower().endswith("png") else "jpeg"
+        return (f"<img src='data:image/{mime};base64,{b64}' style='width:{size}px;height:{size}px;"
+                f"border-radius:50%;object-fit:cover;vertical-align:middle;margin-right:8px;"
+                f"border:2px solid #f5c542'>")
+    except Exception:
+        return ""
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SAJID-ICT"}
 
 NY = pytz.timezone("America/New_York")
@@ -26,14 +46,23 @@ st.markdown(
     """
     <style>
     .stApp {background:#0b0f17;color:#e6e9ef;}
-    .block-container {padding-top:0.8rem;padding-bottom:0.5rem;}
-    .tile {background:#121826;border:1px solid #1f2a3d;border-radius:8px;padding:8px 10px;}
-    .tile .n {font-size:11px;color:#8a94a8;}
-    .tile .v {font-size:18px;font-weight:700;}
-    .tile .s {font-size:10px;color:#6b7488;}
+    html, body, .stApp, .stMarkdown, p, label {font-size:13px !important;}
+    .block-container {padding-top:3rem;padding-bottom:0.3rem;padding-left:0.8rem;padding-right:0.8rem;max-width:100%;}
+    header[data-testid="stHeader"] {height:2.4rem;background:#0b0f17;}
+    div[data-testid="stVerticalBlock"] {gap:0.35rem;}
+    div[data-testid="stHorizontalBlock"] {gap:0.35rem;}
+    div[data-testid="stCaptionContainer"] p {font-size:11px !important;margin:0;}
+    div[data-testid="stCheckbox"] label p, div[data-testid="stRadio"] label p {font-size:12px !important;}
+    div[data-testid="stSlider"] {padding-top:0;margin-top:-6px;}
+    button[kind="segmented_control"], button[kind="segmented_controlActive"] {padding:2px 10px !important;min-height:26px !important;font-size:12px !important;}
+    .tile {background:#121826;border:1px solid #1f2a3d;border-radius:6px;padding:4px 8px;line-height:1.25;}
+    .tile .n {font-size:10px;color:#8a94a8;}
+    .tile .v {font-size:14px;font-weight:700;}
+    .tile .s {font-size:9px;color:#6b7488;}
     .up {color:#22c55e;} .dn {color:#ef4444;}
-    .box {background:#121826;border:1px solid #1f2a3d;border-radius:8px;padding:10px;margin-bottom:8px;}
-    .h {font-size:12px;color:#8a94a8;letter-spacing:1px;margin-bottom:6px;}
+    .box {background:#121826;border:1px solid #1f2a3d;border-radius:6px;padding:7px 9px;margin-bottom:5px;font-size:12px;line-height:1.35;}
+    .box table td {padding:1px 2px;}
+    .h {font-size:10px;color:#8a94a8;letter-spacing:1px;margin-bottom:3px;}
     </style>
     """,
     unsafe_allow_html=True,
@@ -64,12 +93,53 @@ def _clean(df):
 INSTR = {"XAU": ("XAU/USD", "GC=F", "Gold"), "XAG": ("XAG/USD", "SI=F", "Silver")}
 
 
+DK_UNIT = {"1m": (1, "MINUTE"), "5m": (5, "MINUTE"), "15m": (15, "MINUTE"), "30m": (30, "MINUTE"),
+           "1h": (1, "HOUR"), "4h": (4, "HOUR"), "1D": (1, "DAY"), "1W": (1, "WEEK")}
+LAST_ERR = {}
+
+
 def _from_dukascopy(tf, inst="XAU"):
+    """Dukascopy spot. Tries the old (compat) API first, then the new v2 API."""
     name, _, days, _ = TF[tf]
-    interval = getattr(dk, name)
     end = datetime.now(timezone.utc)
     start = end - timedelta(days=days)
-    df = dk.fetch(INSTR[inst][0], interval, dk.OFFER_SIDE_BID, start, end)
+    pair = INSTR[inst][0]
+    try:
+        import dukascopy_python.compat as dkc
+        df = dkc.fetch(pair, getattr(dkc, name), dkc.OFFER_SIDE_BID, start, end)
+        return _clean(df)
+    except Exception as e1:
+        err1 = e1
+    try:
+        n, unit = DK_UNIT[tf]
+        if unit in ("DAY", "WEEK") and not hasattr(dk.TimeUnit, unit):
+            n, unit = (24 if unit == "DAY" else 168), "HOUR"
+        candles = dk.fetch_candles(instrument=pair, interval=n, time_unit=getattr(dk.TimeUnit, unit),
+                                   offer_side=dk.OfferSide.BID, start=start, end=end)
+        df = dk.to_dataframe(candles) if hasattr(dk, "to_dataframe") else pd.DataFrame(candles)
+        if "timestamp" in df.columns:
+            df = df.set_index("timestamp")
+        return _clean(df)
+    except Exception as e2:
+        if hasattr(dk, name):  # very old API: top-level constants
+            df = dk.fetch(pair, getattr(dk, name), dk.OFFER_SIDE_BID, start, end)
+            return _clean(df)
+        raise RuntimeError(f"compat: {err1} | v2: {e2}")
+
+
+KRAKEN_MIN = {"1m": 1, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "4h": 240, "1D": 1440, "1W": 10080}
+
+
+def _from_kraken_paxg(tf):
+    """PAXG (1 token = 1 oz gold) from Kraken's free public API: real-time, follows spot gold closely."""
+    r = requests.get("https://api.kraken.com/0/public/OHLC",
+                     params={"pair": "PAXGUSD", "interval": KRAKEN_MIN[tf]}, headers=UA, timeout=10).json()
+    if r.get("error"):
+        raise RuntimeError(r["error"])
+    key = [k for k in r["result"] if k != "last"][0]
+    df = pd.DataFrame(r["result"][key], columns=["t", "open", "high", "low", "close", "vwap", "volume", "count"])
+    df[["open", "high", "low", "close"]] = df[["open", "high", "low", "close"]].astype(float)
+    df.index = pd.to_datetime(df["t"].astype(int), unit="s", utc=True)
     return _clean(df)
 
 
@@ -89,13 +159,22 @@ def _from_yahoo(tf, inst="XAU"):
 
 @st.cache_data(ttl=REFRESH_SEC, show_spinner=False)
 def gold(tf, inst="XAU"):
+    """Freshest available price: Dukascopy spot -> Kraken PAXG (gold, live) -> Yahoo futures (delayed)."""
     if dk is not None:
         try:
             df = _from_dukascopy(tf, inst)
-            if len(df) > 20:
+            if len(df) > 20 and (datetime.now(timezone.utc) - df.index[-1]).total_seconds() < 3 * 3600:
                 return df, "Dukascopy spot (live)"
-        except Exception:
-            pass
+            LAST_ERR["dukascopy"] = f"stale or short data ({len(df)} bars)"
+        except Exception as e:
+            LAST_ERR["dukascopy"] = str(e)[:160]
+    if inst == "XAU":
+        try:
+            df = _from_kraken_paxg(tf)
+            if len(df) > 20:
+                return df, "PAXG gold token · Kraken (live)"
+        except Exception as e:
+            LAST_ERR["kraken"] = str(e)[:160]
     return _from_yahoo(tf, inst), f"{INSTR[inst][2]} futures {INSTR[inst][1]} (delayed)"
 
 
@@ -379,7 +458,7 @@ def chart(df, tf, opt, sh, sl, fv, sw, ms, lv):
     ys = df.iloc[-show:]
     pad = (ys["high"].max() - ys["low"].min()) * 0.08
     fig.update_layout(
-        height=640, template="plotly_dark", paper_bgcolor="#0b0f17", plot_bgcolor="#0b0f17",
+        height=520, template="plotly_dark", paper_bgcolor="#0b0f17", plot_bgcolor="#0b0f17",
         margin=dict(l=5, r=60, t=10, b=10), xaxis_rangeslider_visible=False, dragmode="pan",
         showlegend=False, uirevision=tf,
         xaxis=dict(range=[df.index[-show], x_end], gridcolor="#151c2b"),
@@ -530,7 +609,7 @@ def setup_card(df, tf, sig, sw, ms, fv, lv, pdh, q, mscore):
             f"<div style='min-width:110px'><div class='s'>{a_}</div><div style='font-weight:700;color:{c_}'>{b_}</div>"
             f"<div class='s'>{s_}</div></div>" for a_, b_, c_, s_ in cols)
         top = (f"<div style='display:flex;align-items:center;gap:10px'>"
-               f"<span style='background:{cls};color:#111;font-weight:800;padding:4px 14px;border-radius:4px'>{sig['dir']}</span>"
+               f"<span style='background:{cls};color:#111;font-weight:800;padding:2px 10px;border-radius:4px'>{sig['dir']}</span>"
                f"<b>{sym} · {tf}</b><span class='s'>{sig['time']}</span></div>"
                f"<div style='display:flex;gap:18px;flex-wrap:wrap;margin:8px 0'>{lv_html}</div>"
                f"<div><b style='color:#22c55e'>Tier {tier}</b> · Quality {quality}/100 · "
@@ -690,8 +769,8 @@ def header(spot_price):
            "Between sessions": "Asia 20:00 ET"}[session_now()]
     st.markdown(
         f"<div class='box' style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap'>"
-        f"<span style='font-size:20px;font-weight:800;color:#f5c542'>SAJID ICT PRO "
-        f"<span style='color:#e6e9ef;font-size:16px'>{spot_price:,.2f}</span></span>"
+        f"<span style='font-size:15px;font-weight:800;color:#f5c542'>{logo_html(24)}SAJID ICT PRO "
+        f"<span style='color:#e6e9ef;font-size:14px'>{spot_price:,.2f}</span></span>"
         f"<span>{clocks}</span>"
         f"<span>GOLD OPEN · {open_now} · next: {nxt}</span>"
         f"<span class='up'>● Online {FEEDS['ok']}/{FEEDS['all']} feeds</span></div>",
@@ -817,18 +896,26 @@ def news_section():
 
 
 # ---------------------------------------------------------------- page
-i1, i2 = st.columns([2, 8])
-INST = "XAG" if i1.radio("Market", ["Gold XAU/USD", "Silver XAG/USD"], horizontal=True, label_visibility="collapsed").startswith("Silver") else "XAU"
-tf = i2.radio("Timeframe", list(TF), index=2, horizontal=True, label_visibility="collapsed")
-c2, c3 = st.columns([6, 4])
-with c2:
+def pick(where, label, options, default, key):
+    """Compact pill buttons when available, radio otherwise."""
+    if hasattr(where, "segmented_control"):
+        v = where.segmented_control(label, options, default=default, key=key, label_visibility="collapsed")
+        return v or default
+    return where.radio(label, options, index=options.index(default), horizontal=True, key=key,
+                       label_visibility="collapsed")
+
+
+i1, i2, i3, i4 = st.columns([2.2, 4.6, 3.6, 1.6])
+INST = "XAG" if pick(i1, "Market", ["Gold", "Silver"], "Gold", "mkt") == "Silver" else "XAU"
+tf = pick(i2, "Timeframe", list(TF), "15m", "tf")
+with i3:
     t = st.columns(5)
     opt = {
-        "fvg": t[0].checkbox("FVG", True), "sweep": t[1].checkbox("Sweeps", True),
-        "mss": t[2].checkbox("MSS", True), "sessions": t[3].checkbox("Sessions", True),
+        "fvg": t[0].checkbox("FVG", True), "sweep": t[1].checkbox("Sweep", True),
+        "mss": t[2].checkbox("MSS", True), "sessions": t[3].checkbox("Sess", True),
         "sr": t[4].checkbox("S/R", True),
     }
-opt["bars"] = c3.slider("Candles on screen", 40, 400, 120, 10)
+opt["bars"] = i4.slider("Candles", 40, 500, 200, 10, label_visibility="collapsed")
 
 
 @st.fragment(run_every=REFRESH_SEC)
@@ -849,6 +936,8 @@ def live():
 
     left, right = st.columns([7, 3])
     with left:
+        if "delayed" in src and LAST_ERR:
+            st.caption("Live source issue: " + " · ".join(f"{k}: {v}" for k, v in LAST_ERR.items()))
         st.caption(f"{INSTR[INST][0]} · {tf} · {src} · updated {datetime.now(NY).strftime('%H:%M:%S')} ET "
                    f"· scroll to zoom, drag to move")
         chart(df, tf, opt, sh, sl, fv, sw, ms, lv)
