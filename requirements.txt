@@ -1,7 +1,6 @@
 streamlit>=1.37
 yfinance
-mplfinance
-matplotlib
+plotly
 pandas
 numpy
 pytz
