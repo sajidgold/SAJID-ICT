@@ -1,0 +1,9 @@
+streamlit>=1.37
+yfinance
+plotly
+pandas
+numpy
+pytz
+dukascopy-python
+six
+tzdata

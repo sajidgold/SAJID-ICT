@@ -1,0 +1,1515 @@
+# SAJID ICT MENTOR - one-file Streamlit dashboard built only from the ICT Monthly Mentorship slides
+# (Swing model, Short term model, Daytrading model, Amplified daytrading & scalping).
+# All times are New York time. Gold pip = $0.10 (20 pips = $2.00, 40 pips = $4.00).
+import os
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+import requests
+
+try:
+    import streamlit as st
+except Exception:  # lets the logic be tested without streamlit
+    st = None
+try:
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+except Exception:
+    go = None
+try:
+    import yfinance as yf
+except Exception:
+    yf = None
+try:
+    import dukascopy_python as dk
+except Exception:
+    dk = None
+
+NY = ZoneInfo("America/New_York")
+UTC = timezone.utc
+PIP = 0.10                       # gold: 1 pip = $0.10
+UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SAJID-ICT"}
+REFRESH_SEC = 30
+DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]
+
+
+def cache(ttl):
+    if st is None:
+        return lambda f: f
+    return st.cache_data(ttl=ttl, show_spinner=False)
+
+
+# ================================================================ DATA
+# tf: (dukascopy interval, yahoo interval, days of history)
+TF = {
+    "1m": ("1", "MINUTE", "1m", 1), "5m": ("5", "MINUTE", "5m", 3), "15m": ("15", "MINUTE", "15m", 8),
+    "30m": ("30", "MINUTE", "30m", 14), "1h": ("1", "HOUR", "1h", 40), "4h": ("4", "HOUR", "1h", 120),
+    "1D": ("1", "DAY", "1d", 500), "1W": ("1", "WEEK", "1wk", 2000),
+}
+LAST_ERR = {}
+
+
+def _clean(df):
+    df = df.rename(columns=str.lower)
+    df = df[["open", "high", "low", "close"]].astype(float).dropna()
+    idx = pd.to_datetime(df.index)
+    idx = idx.tz_localize("UTC") if idx.tz is None else idx.tz_convert("UTC")
+    df.index = idx.tz_convert(NY)
+    return df[~df.index.duplicated()].sort_index()
+
+
+def _resample(df, rule):
+    return df.resample(rule).agg({"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
+
+
+def _dukascopy(tf, pair="XAU/USD"):
+    n, unit, _, days = TF[tf]
+    end = datetime.now(UTC)
+    start = end - timedelta(days=days)
+    try:
+        import dukascopy_python.compat as dkc
+        name = {"MINUTE": "MIN", "HOUR": "HOUR", "DAY": "DAY", "WEEK": "WEEK"}[unit]
+        df = dkc.fetch(pair, getattr(dkc, f"INTERVAL_{name}_{n}"), dkc.OFFER_SIDE_BID, start, end)
+        return _clean(df)
+    except Exception as e1:
+        err = e1
+    try:
+        u = unit
+        nn = int(n)
+        if u in ("DAY", "WEEK") and not hasattr(dk.TimeUnit, u):
+            nn, u = (24 if u == "DAY" else 168), "HOUR"
+        c = dk.fetch_candles(instrument=pair, interval=nn, time_unit=getattr(dk.TimeUnit, u),
+                             offer_side=dk.OfferSide.BID, start=start, end=end)
+        df = dk.to_dataframe(c) if hasattr(dk, "to_dataframe") else pd.DataFrame(c)
+        if "timestamp" in df.columns:
+            df = df.set_index("timestamp")
+        return _clean(df)
+    except Exception as e2:
+        raise RuntimeError(f"{err} | {e2}")
+
+
+KRAKEN = {"1m": 1, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "4h": 240, "1D": 1440, "1W": 10080}
+
+
+def _kraken(tf):
+    r = requests.get("https://api.kraken.com/0/public/OHLC", params={"pair": "PAXGUSD", "interval": KRAKEN[tf]},
+                     headers=UA, timeout=10).json()
+    if r.get("error"):
+        raise RuntimeError(r["error"])
+    key = [k for k in r["result"] if k != "last"][0]
+    df = pd.DataFrame(r["result"][key], columns=["t", "open", "high", "low", "close", "vwap", "v", "n"])
+    df.index = pd.to_datetime(df["t"].astype(int), unit="s", utc=True)
+    return _clean(df)
+
+
+def _yahoo(tf, sym="GC=F"):
+    _, _, yint, days = TF[tf]
+    period = "5d" if yint == "1m" else (f"{min(days, 59)}d" if yint.endswith("m") else f"{min(days, 700)}d")
+    if yint == "1wk":
+        period = "10y"
+    df = yf.download(sym, period=period, interval=yint, progress=False, auto_adjust=False)
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    df = _clean(df)
+    return _resample(df, "4h") if tf == "4h" else df
+
+
+@cache(REFRESH_SEC)
+def gold(tf):
+    """Freshest gold price available: Dukascopy spot -> Kraken PAXG -> Yahoo futures (delayed)."""
+    if tf in ("2h", "3h"):
+        df, src = gold("1h")
+        return _resample(df, tf), src
+    if tf == "1M":
+        df, src = gold("1W")
+        try:
+            return _resample(df, "MS"), src
+        except Exception:
+            return _resample(df, "M"), src
+    if dk is not None:
+        try:
+            df = _dukascopy(tf)
+            if len(df) > 20 and (datetime.now(UTC) - df.index[-1]).total_seconds() < 4 * 86400:
+                return df, "Dukascopy spot"
+        except Exception as e:
+            LAST_ERR["dukascopy"] = str(e)[:150]
+    try:
+        df = _kraken(tf)
+        if len(df) > 20:
+            return df, "PAXG gold · Kraken"
+    except Exception as e:
+        LAST_ERR["kraken"] = str(e)[:150]
+    return _yahoo(tf), "Gold futures GC=F (delayed)"
+
+
+@cache(REFRESH_SEC)
+def other(inst, tf):
+    """Silver (Dukascopy spot -> Yahoo SI=F) and the US Dollar Index DXY (Yahoo DX-Y.NYB, delayed)."""
+    base = {"2h": "1h", "3h": "1h"}.get(tf, tf)
+    if inst == "XAG" and dk is not None:
+        try:
+            df = _dukascopy(base, "XAG/USD")
+            if len(df) > 20:
+                return (_resample(df, tf) if base != tf else df), "Silver spot · Dukascopy"
+        except Exception as e:
+            LAST_ERR["silver"] = str(e)[:150]
+    sym = "SI=F" if inst == "XAG" else "DX-Y.NYB"
+    df = _yahoo(base, sym)
+    return (_resample(df, tf) if base != tf else df), ("Silver futures SI=F (delayed)" if inst == "XAG" else "DXY · ICE (delayed)")
+
+
+@cache(900)
+def calendar():
+    """Forex Factory weekly calendar (free JSON)."""
+    try:
+        r = requests.get("https://nfs.faireconomy.media/ff_calendar_thisweek.json", headers=UA, timeout=15)
+        df = pd.DataFrame(r.json())
+        df["date"] = pd.to_datetime(df["date"], utc=True).dt.tz_convert(NY)
+        return df
+    except Exception:
+        return None
+
+
+# ================================================================ BASIC TOOLS
+def swings(df, n=2):
+    h, l = df["high"].values, df["low"].values
+    sh, sl = [], []
+    for i in range(n, len(df) - n):
+        if h[i] == h[i - n:i + n + 1].max():
+            sh.append(i)
+        if l[i] == l[i - n:i + n + 1].min():
+            sl.append(i)
+    return sh, sl
+
+
+def atr(df, n=14):
+    pc = df["close"].shift()
+    tr = pd.concat([df["high"] - df["low"], (df["high"] - pc).abs(), (df["low"] - pc).abs()], axis=1).max(axis=1)
+    return float(tr.rolling(n, min_periods=1).mean().iloc[-1])
+
+
+def williams_r(df, n=10):
+    """10 period Williams %R (ICT sentiment): -80..-100 = most bearish, 0..-20 = most bullish."""
+    hh = df["high"].rolling(n).max()
+    ll = df["low"].rolling(n).min()
+    return -100 * (hh - df["close"]) / (hh - ll).replace(0, np.nan)
+
+
+def bias(df):
+    """Order flow from market structure only: higher highs + higher lows = bullish, lower highs + lower lows =
+    bearish; a close through the last swing high / low (break in structure) overrides."""
+    if df is None or len(df) < 12:
+        return 0, "—"
+    sh, sl = swings(df, 2)
+    h, l, c = df["high"].values, df["low"].values, df["close"].values
+    s = 0
+    if len(sh) > 1:
+        s += 1 if h[sh[-1]] > h[sh[-2]] else -1
+    if len(sl) > 1:
+        s += 1 if l[sl[-1]] > l[sl[-2]] else -1
+    if sh and c[-1] > h[sh[-1]]:
+        s = 2
+    elif sl and c[-1] < l[sl[-1]]:
+        s = -2
+    return s, ("Bullish" if s > 0 else "Bearish" if s < 0 else "Neutral")
+
+
+def dealing_range(df):
+    """Range between the last swing high and swing low (fib 0-100). 50% = equilibrium."""
+    sh, sl = swings(df, 2)
+    if not sh or not sl:
+        hi, lo = df["high"].tail(40).max(), df["low"].tail(40).min()
+    else:
+        a = min(sh[-1], sl[-1])
+        hi, lo = df["high"].values[a:].max(), df["low"].values[a:].min()
+    eq = (hi + lo) / 2
+    p = df["close"].iloc[-1]
+    pos = (p - lo) / (hi - lo) * 100 if hi > lo else 50
+    return {"hi": float(hi), "lo": float(lo), "eq": float(eq), "pos": float(pos),
+            "zone": "Premium" if p > eq else "Discount"}
+
+
+# ================================================================ PD ARRAY MATRIX
+def pd_arrays(df, tf, look=150):
+    """All PD arrays of the matrix: old high/low, rejection block, order block, FVG, liquidity void,
+    breaker, mitigation block. side 'bear' = premium (sell) array, 'bull' = discount (buy) array."""
+    out = []
+    if df is None or len(df) < 10:
+        return out
+    d = df.tail(look).reset_index()
+    tcol = d.columns[0]
+    o, h, l, c = (d[k].values for k in ("open", "high", "low", "close"))
+    n = len(d)
+    a = atr(df)
+    sh, sl = swings(d, 2)
+
+    def add(kind, side, lo, hi, i, extra=None):
+        out.append({"tf": tf, "kind": kind, "side": side, "lo": float(lo), "hi": float(hi), "time": d[tcol].iloc[i],
+                    "i": i, **(extra or {})})
+
+    # old highs / lows that are still untaken (liquidity) + rejection blocks (wicks of those swings)
+    for i in sh:
+        if h[i + 1:].max(initial=-np.inf) < h[i]:
+            add("Old High", "bear", h[i], h[i], i)
+            top = max(o[i], c[i])
+            if h[i] - top > 0.3 * (h[i] - l[i]):
+                add("Rejection Block", "bear", top, h[i], i)
+    for i in sl:
+        if l[i + 1:].min(initial=np.inf) > l[i]:
+            add("Old Low", "bull", l[i], l[i], i)
+            bot = min(o[i], c[i])
+            if bot - l[i] > 0.3 * (h[i] - l[i]):
+                add("Rejection Block", "bull", l[i], bot, i)
+
+    # fair value gaps + order blocks (last opposite candle before the displacement) + breakers
+    for i in range(2, n):
+        if l[i] > h[i - 2]:                                   # bullish FVG
+            lo_, hi_ = h[i - 2], l[i]
+            if l[i + 1:].min(initial=np.inf) > lo_:
+                add("Fair Value Gap", "bull", lo_, hi_, i - 1)
+            for j in range(i - 2, max(i - 7, -1), -1):
+                if c[j] < o[j]:
+                    broken = (c[j + 1:] < l[j]).any()
+                    if not broken:
+                        add("Order Block", "bull", l[j], h[j], j, {"open": o[j], "mt": (o[j] + c[j]) / 2})
+                    elif h[j + 1:].max(initial=-np.inf) > 0 and (c[-1] < l[j]):
+                        add("Breaker", "bear", l[j], h[j], j)        # failed bullish OB -> bearish breaker
+                    break
+        elif h[i] < l[i - 2]:                                 # bearish FVG
+            lo_, hi_ = h[i], l[i - 2]
+            if h[i + 1:].max(initial=-np.inf) < hi_:
+                add("Fair Value Gap", "bear", lo_, hi_, i - 1)
+            for j in range(i - 2, max(i - 7, -1), -1):
+                if c[j] > o[j]:
+                    broken = (c[j + 1:] > h[j]).any()
+                    if not broken:
+                        add("Order Block", "bear", l[j], h[j], j, {"open": o[j], "mt": (o[j] + c[j]) / 2})
+                    elif c[-1] > h[j]:
+                        add("Breaker", "bull", l[j], h[j], j)        # failed bearish OB -> bullish breaker
+                    break
+
+    # liquidity voids: one-sided large candles not yet traded back through
+    for i in range(1, n):
+        rng = h[i] - l[i]
+        if rng > 2 * a and abs(c[i] - o[i]) > 0.7 * rng:
+            if c[i] > o[i] and l[i + 1:].min(initial=np.inf) > o[i]:
+                add("Liquidity Void", "bull", o[i], c[i], i)
+            elif c[i] < o[i] and h[i + 1:].max(initial=-np.inf) < o[i]:
+                add("Liquidity Void", "bear", c[i], o[i], i)
+
+    # mitigation blocks: failure swing (lower high / higher low) then break of the swing between
+    for k in range(1, len(sh)):
+        A, C = sh[k - 1], sh[k]
+        if h[C] < h[A]:
+            mids = [s for s in sl if A < s < C]
+            if mids and (c[C:] < l[mids[-1]]).any() and h[C + 1:].max(initial=-np.inf) < h[C]:
+                add("Mitigation Block", "bear", min(o[C], c[C]), h[C], C)
+    for k in range(1, len(sl)):
+        A, C = sl[k - 1], sl[k]
+        if l[C] > l[A]:
+            mids = [s for s in sh if A < s < C]
+            if mids and (c[C:] > h[mids[-1]]).any() and l[C + 1:].min(initial=np.inf) > l[C]:
+                add("Mitigation Block", "bull", l[C], max(o[C], c[C]), C)
+    seen, uniq = set(), []
+    for x in out:
+        key = (x["kind"], x["side"], round(x["lo"], 2), round(x["hi"], 2))
+        if key not in seen:
+            seen.add(key)
+            uniq.append(x)
+    return uniq
+
+
+def liquidity_pools(df, tf, tol_pips=15):
+    """Equal highs (buy-side liquidity) and equal lows (sell-side liquidity) still untaken."""
+    out = []
+    if df is None or len(df) < 10:
+        return out
+    sh, sl = swings(df, 2)
+    h, l = df["high"].values, df["low"].values
+    tol = tol_pips * PIP
+    for arr, idx, side, name in ((h, sh, "bear", "Equal Highs · buy stops"), (l, sl, "bull", "Equal Lows · sell stops")):
+        for a_, b_ in zip(idx, idx[1:]):
+            if abs(arr[a_] - arr[b_]) <= tol:
+                lvl = max(arr[a_], arr[b_]) if side == "bear" else min(arr[a_], arr[b_])
+                after = arr[b_ + 1:]
+                taken = (after > lvl).any() if side == "bear" else (after < lvl).any()
+                if not taken:
+                    out.append({"tf": tf, "kind": name, "side": side, "lo": float(lvl), "hi": float(lvl),
+                                "time": df.index[b_], "i": b_})
+    return out
+
+
+TF_RANK = {"1M": 0, "1W": 1, "1D": 2, "4h": 3, "1h": 4, "15m": 5}
+
+
+def matrix(arrays, price, per_tf=3):
+    """Split into premium (above price) and discount (below price): nearest few per timeframe, higher timeframes first."""
+    def pick(lst, key):
+        res = []
+        for t in sorted(set(x["tf"] for x in lst), key=lambda t: TF_RANK.get(t, 9)):
+            res += sorted([x for x in lst if x["tf"] == t], key=key)[:per_tf]
+        return res
+    prem = pick([x for x in arrays if x["lo"] > price], lambda x: x["lo"])
+    disc = pick([x for x in arrays if x["hi"] < price], lambda x: -x["hi"])
+    inside = [x for x in arrays if x["lo"] <= price <= x["hi"]]
+    return prem, disc, inside
+
+
+def nearest(lst, price, above, n):
+    if above:
+        return sorted([x for x in lst if x["lo"] > price], key=lambda x: x["lo"])[:n]
+    return sorted([x for x in lst if x["hi"] < price], key=lambda x: -x["hi"])[:n]
+
+
+def dedupe_levels(lst, tol=0.5):
+    """Same liquidity level seen on several timeframes -> keep the highest timeframe."""
+    out = []
+    for x in sorted(lst, key=lambda x: TF_RANK.get(x["tf"], 9)):
+        if not any(abs(x["lo"] - y["lo"]) <= tol for y in out):
+            out.append(x)
+    return out
+
+
+def last_traded(arrays, df):
+    """Which side of the matrix was traded to most recently -> the opposite side is sought next."""
+    best, side = None, None
+    for x in arrays:
+        hit = df[(df["high"] >= x["lo"]) & (df["low"] <= x["hi"])]
+        hit = hit[hit.index > x["time"]]
+        if len(hit) and (best is None or hit.index[-1] > best):
+            best, side = hit.index[-1], x
+    return side, best
+
+
+# ================================================================ BIAS / MWD
+def mwd_text(m, w, d):
+    s = lambda v: "Bullish" if v > 0 else "Bearish" if v < 0 else "Neutral"
+    if m < 0 and w < 0 and d < 0:
+        return "Bearish MWD: sell Daily + 4H bearish premium arrays."
+    if m < 0 and w < 0 and d > 0:
+        return "Bearish MWD sequential (M- W- D+): sell Daily premium arrays nested in Weekly premium arrays; sell 4H premium arrays at Daily / nested in Weekly."
+    if m < 0 and w > 0 and d > 0:
+        return "Bearish MWD sequential (M- W+ D+): sell Daily premium arrays nested in Monthly premium arrays; sell 4H premium arrays at Weekly / nested in Monthly."
+    if m > 0 and w > 0 and d > 0:
+        return "Bullish MWD: buy Daily + 4H bullish discount arrays."
+    if m > 0 and w > 0 and d < 0:
+        return "Bullish MWD sequential (M+ W+ D-): buy Daily discount arrays nested in Weekly discount arrays; buy 4H discount arrays at Daily / nested in Weekly."
+    if m > 0 and w < 0 and d < 0:
+        return "Bullish MWD sequential (M+ W- D-): buy Daily discount arrays nested in Monthly discount arrays; buy 4H discount arrays at Weekly / nested in Monthly."
+    return f"Mixed MWD (M {s(m)}, W {s(w)}, D {s(d)}): no clean sequential – wait for alignment."
+
+
+def breaker_warning(df, name):
+    """'Avoid selling premium arrays if it just posted a lower low and rejected - as a bullish breaker' (and mirror)."""
+    if df is None or len(df) < 3:
+        return None
+    p, c = df.iloc[-3], df.iloc[-2]          # last two completed bars
+    if c["low"] < p["low"] and c["close"] > p["low"]:
+        return f"{name} just posted a lower low and rejected (bullish breaker) → AVOID selling {name} premium arrays"
+    if c["high"] > p["high"] and c["close"] < p["high"]:
+        return f"{name} just posted a higher high and rejected (bearish breaker) → AVOID buying {name} discount arrays"
+    return None
+
+
+# ================================================================ TIME / DAILY RANGE
+def tday(ts):
+    """IPDA trading day: a new day starts 18:00 New York (Sunday evening belongs to Monday)."""
+    return (ts + timedelta(hours=6)).date()
+
+
+def day_levels(m15, h1):
+    """Daily range framework levels for the current (or last) trading day."""
+    td = pd.Series([tday(t) for t in m15.index], index=m15.index)
+    today = td.iloc[-1]
+    days = sorted(set(td))
+    prev = days[-2] if len(days) > 1 else today
+    t0 = datetime(today.year, today.month, today.day, tzinfo=NY)
+    p0 = datetime(prev.year, prev.month, prev.day, tzinfo=NY)
+    eve = t0 - timedelta(days=1) if today.weekday() != 0 else t0 - timedelta(days=1)  # Sunday evening for Monday
+    cur = m15[td == today]
+    prv = m15[td == prev]
+    L = {"today": today, "prev": prev, "cur": cur}
+    L["price"] = float(m15["close"].iloc[-1])
+    # IPDA true day open = midnight New York
+    mid = m15[(m15.index >= t0) & (m15.index < t0 + timedelta(minutes=15))]
+    L["tdo"] = float(mid["open"].iloc[0]) if len(mid) else None
+    # 0 GMT open (Asian open scalp)
+    g0 = datetime(today.year, today.month, today.day, tzinfo=UTC)
+    g = m15[(m15.index >= g0 - timedelta(days=1)) & (m15.index < g0 - timedelta(days=1) + timedelta(minutes=15))]
+    g = g if len(g) else m15[(m15.index >= g0) & (m15.index < g0 + timedelta(minutes=15))]
+    L["gmt0"] = float(g["open"].iloc[0]) if len(g) else None
+    # Sunday open of this week
+    wk = [d for d in days if d.isocalendar()[1] == today.isocalendar()[1] and d.year == today.year]
+    w_bars = m15[td.isin(wk)]
+    L["week"] = w_bars
+    L["sunday_open"] = float(w_bars["open"].iloc[0]) if len(w_bars) else None
+    # Asian range 20:00 -> 00:00 New York
+    a = m15[(m15.index >= eve.replace(hour=20)) & (m15.index < t0)]
+    L["asia_hi"], L["asia_lo"] = (float(a["high"].max()), float(a["low"].min())) if len(a) else (None, None)
+    # CBDR 14:00 -> 20:00 previous day
+    cb = m15[(m15.index >= eve.replace(hour=14)) & (m15.index < eve.replace(hour=20))]
+    L["cbdr_hi"], L["cbdr_lo"] = (float(cb["high"].max()), float(cb["low"].min())) if len(cb) else (None, None)
+    # previous day high / low and previous day New York session high / low (07:00-16:00)
+    L["pdh"], L["pdl"] = (float(prv["high"].max()), float(prv["low"].min())) if len(prv) else (None, None)
+    pny = prv[(prv.index >= p0.replace(hour=7)) & (prv.index < p0.replace(hour=16))]
+    L["pny_hi"], L["pny_lo"] = (float(pny["high"].max()), float(pny["low"].min())) if len(pny) else (None, None)
+    # today's high / low and when
+    L["hod"], L["lod"] = float(cur["high"].max()), float(cur["low"].min())
+    L["hod_t"], L["lod_t"] = cur["high"].idxmax(), cur["low"].idxmin()
+    # London (02:00-05:00) and New York (07:00-10:00) killzone highs / lows today
+    for k, (s, e) in {"lon": (2, 5), "ny": (7, 10)}.items():
+        z = cur[(cur.index >= t0.replace(hour=s)) & (cur.index < t0.replace(hour=e))]
+        L[k + "_hi"], L[k + "_lo"] = (float(z["high"].max()), float(z["low"].min())) if len(z) else (None, None)
+    # 5 day ADR from completed trading days (1h data)
+    hd = pd.Series([tday(t) for t in h1.index], index=h1.index)
+    dr = h1.groupby(hd.values).agg(high=("high", "max"), low=("low", "min"))
+    dr = dr[dr.index < today]
+    L["adr"] = float((dr["high"] - dr["low"]).tail(5).mean()) if len(dr) else None
+    if L["adr"]:
+        L["adr_hi"] = L["lod"] + L["adr"]
+        L["adr_lo"] = L["hod"] - L["adr"]
+        L["adr_used"] = (L["hod"] - L["lod"]) / L["adr"] * 100
+    # intra-week high / low before today
+    before = w_bars[td.loc[w_bars.index] < today] if len(w_bars) else w_bars
+    L["iw_hi"] = float(before["high"].max()) if len(before) else None
+    L["iw_lo"] = float(before["low"].min()) if len(before) else None
+    L["now"] = m15.index[-1]
+    return L
+
+
+def session_now(t=None):
+    t = t or datetime.now(NY)
+    h = t.hour + t.minute / 60
+    if 20 <= h or h < 0.0001:
+        return "Asian Range (20:00-00:00)"
+    if 2 <= h < 5:
+        return "London Killzone (02:00-05:00)"
+    if 7 <= h < 10:
+        return "New York Killzone (07:00-10:00)"
+    if 10 <= h < 12:
+        return "London Close (10:00-12:00)"
+    if 14 <= h < 20:
+        return "CBDR (14:00-20:00)"
+    return "Between killzones"
+
+
+# ================================================================ WEEKLY PROFILES
+def week_table(L):
+    w = L["week"]
+    if not len(w):
+        return [], None, None
+    td = [tday(t) for t in w.index]
+    g = w.groupby(td).agg(open=("open", "first"), high=("high", "max"), low=("low", "min"), close=("close", "last"))
+    rows = []
+    for d, r in g.iterrows():
+        rows.append({"day": DAYS[d.weekday()] if d.weekday() < 5 else str(d), "date": d, **r.to_dict()})
+    hi_day = max(rows, key=lambda x: x["high"])["day"]
+    lo_day = min(rows, key=lambda x: x["low"])["day"]
+    return rows, hi_day, lo_day
+
+
+def weekly_profile(L, wbias, prem, disc, d_arrays):
+    """Which weekly range profile is forming + what to expect today and next days."""
+    rows, hi_day, lo_day = week_table(L)
+    today = DAYS[L["today"].weekday()] if L["today"].weekday() < 5 else "Weekend"
+    notes = []
+    sun = L["sunday_open"]
+    p = L["price"]
+    if sun:
+        if wbias > 0:
+            notes.append(f"Sunday open filter (bullish week): Sunday open {sun:,.2f}. "
+                         + ("Price traded below it early in the week ✔. " if any(r["low"] < sun for r in rows[:2]) else "")
+                         + ("Price ABOVE Sunday open → look to BUY day trades" if p > sun else "Price below Sunday open → wait")
+                         + " until a HTF PD array is traded to.")
+        elif wbias < 0:
+            notes.append(f"Sunday open filter (bearish week): Sunday open {sun:,.2f}. "
+                         + ("Price BELOW Sunday open → look to SELL day trades" if p < sun else "Price above Sunday open → wait")
+                         + " until a HTF PD array is traded to.")
+    mon_wed = [r for r in rows if r["day"] in ("Monday", "Tuesday", "Wednesday")]
+    rng_mw = (max(r["high"] for r in mon_wed) - min(r["low"] for r in mon_wed)) if mon_wed else 0
+    consolid = bool(L["adr"]) and len(mon_wed) == 3 and rng_mw < 1.5 * L["adr"]
+    profile = "Not clear yet"
+    expect = {}
+    if wbias < 0:
+        if hi_day == "Tuesday" and today in ("Wednesday", "Thursday", "Friday"):
+            profile = "Classic Tuesday High of Week (bearish) – in play"
+        elif today in ("Monday", "Tuesday"):
+            profile = "Classic Tuesday High of Week (bearish) – anticipated"
+        if consolid and today in ("Thursday", "Friday"):
+            profile = "Consolidation Thursday Reversal (bearish) – watch run of intra-week HIGH"
+        expect = {
+            "Monday": "Hovers BELOW a HTF premium array (manipulation). Do not chase.",
+            "Tuesday": "London or New York drive HIGHER into the HTF premium array = High of Week. Sell there.",
+            "Wednesday": "Decline from Tuesday high toward discount arrays.",
+            "Thursday": "Decline continues into the discount array / low of week. If Mon-Wed consolidated: run of intra-week high on news ~14:00 NY (turtle soup) then reversal lower.",
+            "Friday": "Small bounce off the low – take profits.",
+        }
+    elif wbias > 0:
+        if lo_day == "Wednesday" and today in ("Thursday", "Friday"):
+            profile = "Wednesday Low of Week (bullish) – in play"
+        elif today in ("Monday", "Tuesday", "Wednesday"):
+            profile = "Wednesday Low of Week (bullish) – anticipated (Mon/Tue can be down days)"
+        if consolid and today in ("Thursday", "Friday"):
+            profile = "Consolidation Thursday Reversal (bullish) – watch run of intra-week LOW"
+        if len(mon_wed) >= 2 and mon_wed[0]["close"] > mon_wed[0]["open"] and consolid and today in ("Wednesday", "Thursday", "Friday"):
+            profile = "Consolidation Midweek Rally (bullish) – expansion above intra-week high on news"
+        expect = {
+            "Monday": "Hovers ABOVE a HTF discount array. Market rallies first (impulse swing).",
+            "Tuesday": "Still hovering above the discount array / retracement begins.",
+            "Wednesday": "London or New York drop INTO the HTF discount array = Low of Week (killzone). Buy there.",
+            "Thursday": "Expansion higher. If Mon-Wed consolidated: run of intra-week low on FOMC/NFP ~14:00 NY (turtle soup long) then rally.",
+            "Friday": "Expansion to higher highs / premium array + fib 1.27 or 1.68.",
+        }
+    # midweek rally fib projection: Monday low (swing) to Tuesday high (fulcrum)
+    fib = None
+    if len(rows) >= 2:
+        lo0, hi0 = rows[0]["low"], max(r["high"] for r in rows[:2])
+        rng = hi0 - lo0
+        fib = {"1.27": hi0 + 0.27 * rng, "1.68": hi0 + 0.68 * rng, "base": lo0, "fulcrum": hi0}
+    return {"rows": rows, "hi_day": hi_day, "lo_day": lo_day, "today": today, "profile": profile,
+            "expect": expect, "notes": notes, "consolid": consolid, "fib": fib}
+
+
+# ================================================================ ENTRY ENGINE (Sentiment Effect)
+def touched(df, arrs):
+    return [x for x in arrs if ((df["high"] >= x["lo"]) & (df["low"] <= x["hi"])).any()]
+
+
+def entry_plan(L, m15, dbias, h4bias, d_arr, h4_arr, a15, h1_arr, dr_d, brk, weekday, season=None, w_arr=None):
+    """Long / short day-trade checklist exactly as the slides describe."""
+    plans = []
+    cur = L["cur"]
+    t0 = datetime(L["today"].year, L["today"].month, L["today"].day, tzinfo=NY)
+    after = cur[cur.index >= t0]
+    wr = williams_r(m15)
+    p = L["price"]
+    adr = L.get("adr") or 0
+    htf = d_arr + h4_arr
+    for side in ("BUY", "SELL"):
+        bull = side == "BUY"
+        chk = []
+        dir_ok = (dbias > 0 or h4bias > 0) if bull else (dbias < 0 or h4bias < 0)
+        chk.append(("Daily or 4H direction " + ("bullish" if bull else "bearish") + " (highest importance)", dir_ok, True))
+        in_play = [x for x in htf if x["side"] == ("bull" if bull else "bear")]
+        recent = touched(cur, in_play)
+        zone_ok = bool(recent) or (dr_d["zone"] == ("Discount" if bull else "Premium"))
+        chk.append((("Daily / min 4H DISCOUNT array in play" if bull else "Daily / min 4H PREMIUM array in play"), zone_ok, True))
+        opp = sorted([x for x in htf if (x["lo"] > p if bull else x["hi"] < p)],
+                     key=lambda x: (x["lo"] - p) if bull else (p - x["hi"]))
+        room = (opp[0]["lo"] - p) if (opp and bull) else ((p - opp[0]["hi"]) if opp else 0)
+        chk.append((f"Sufficient room to opposing D/4H array ({room / PIP:,.0f} pips)", room >= 0.5 * adr if adr else room > 0, True))
+        if L["tdo"] is not None and L["asia_lo"] is not None and len(after):
+            if bull:
+                raid = after["low"].min() < min(L["tdo"], L["asia_lo"])
+            else:
+                raid = after["high"].max() > max(L["tdo"], L["asia_hi"])
+        else:
+            raid = False
+        chk.append(("Price " + ("DECLINED under the Opening Price (00:00) AND the Asian Range LOW" if bull
+                                else "RALLIED above the Opening Price (00:00) AND the Asian Range HIGH"), raid, True))
+        ext_t = (after["low"].idxmin() if bull else after["high"].idxmax()) if len(after) else None
+        ext = (after["low"].min() if bull else after["high"].max()) if len(after) else None
+        arr15 = [x for x in a15 if x["side"] == ("bull" if bull else "bear")]
+        hit15 = [x for x in arr15 if ext is not None and x["lo"] <= ext <= x["hi"] + 3 * PIP and x["time"] < ext_t] if ext_t is not None else []
+        chk.append(("Raid reached a logical 15m " + ("DISCOUNT" if bull else "PREMIUM") + " array"
+                    + (f" ({hit15[0]['kind']})" if hit15 else ""), bool(hit15), True))
+        wr_at = float(wr.loc[ext_t]) if ext_t is not None and ext_t in wr.index and not np.isnan(wr.loc[ext_t]) else None
+        sent_ok = wr_at is not None and (wr_at <= -80 if bull else wr_at >= -20)
+        chk.append((f"Short-term sentiment most {'BEARISH' if bull else 'BULLISH'} at the raid (W%R10 = "
+                    + (f"{wr_at:.0f})" if wr_at is not None else "n/a)"), sent_ok, True))
+        hover = 0
+        if ext_t is not None:
+            post = m15[m15.index > ext_t]
+            band = 0.25 * (L["adr"] or atr(m15) * 4)
+            hover = int(((post["low"] - ext).abs() < band).sum()) if bull else int(((ext - post["high"]).abs() < band).sum())
+            left = (post["close"].iloc[-1] > ext + band) if (bull and len(post)) else ((post["close"].iloc[-1] < ext - band) if len(post) else False)
+        else:
+            left = False
+        chk.append((f"Price left the array sharply (hovered {hover} bars – the longer, the lower the odds)", bool(left) and hover <= 6, False))
+        kz = ext_t is not None and (2 <= ext_t.hour < 5 or 7 <= ext_t.hour < 10)
+        chk.append(("Raid formed inside London (02-05) or New York (07-10) killzone", kz, False))
+        # nested: the HTF array in play sits at / inside a higher timeframe array of the same side
+        outer = [x for x in (w_arr or []) + d_arr if x["side"] == ("bull" if bull else "bear")]
+        nested = any(o_["lo"] - 3 * PIP <= x["hi"] and x["lo"] <= o_["hi"] + 3 * PIP and o_["tf"] != x["tf"]
+                     for x in recent for o_ in outer)
+        chk.append(("4H/Daily array nested in a Daily/Weekly " + ("discount" if bull else "premium") + " array", nested, False))
+        if season:
+            sk = season.get("quarter")
+            if sk in ("Bullish", "Bearish"):
+                chk.append((f"Current / new quarter expected {sk} (your setting)", sk == ("Bullish" if bull else "Bearish"), False))
+            sz = season.get("season")
+            if sz in ("Bullish", "Bearish"):
+                chk.append((f"Seasonal tendency {sz} (your setting · not required)", sz == ("Bullish" if bull else "Bearish"), False))
+        if not bull:
+            chk.append(("Ideal shorting day: Monday / Tuesday / Wednesday", weekday in (0, 1, 2), False))
+        cb = (L["cbdr_hi"] - L["cbdr_lo"]) / PIP if L["cbdr_hi"] else None
+        if not bull:
+            chk.append((f"CBDR less than 40 pips ideally ({cb:,.0f} pips)" if cb else "CBDR n/a", bool(cb and cb < 40), False))
+        warn = [b for b in brk if b and (("AVOID selling" in b) if not bull else ("AVOID buying" in b))]
+        chk.append(("No breaker warning against this side" + (f": {warn[0]}" if warn else ""), not warn, True))
+        req = all(ok for _, ok, r in chk if r)
+        score = sum(ok for _, ok, _ in chk)
+        sig = None
+        if ext is not None:
+            entry = (hit15[0]["hi"] if bull else hit15[0]["lo"]) if hit15 else p
+            sl = ext - 3 * PIP if bull else ext + 3 * PIP
+            risk = abs(entry - sl) or PIP
+            tgts = []
+            if adr:
+                tgts.append(("5-day ADR " + ("high" if bull else "low"), L["lod"] + adr if bull else L["hod"] - adr))
+            nxt = sorted([x for x in h1_arr + h4_arr if (x["lo"] > entry if bull else x["hi"] < entry) and x["side"] == ("bear" if bull else "bull")],
+                         key=lambda x: (x["lo"] - entry) if bull else (entry - x["hi"]))
+            if nxt:
+                tgts.append((f"next {nxt[0]['tf']} {'premium' if bull else 'discount'} array ({nxt[0]['kind']})",
+                             nxt[0]["lo"] if bull else nxt[0]["hi"]))
+            if opp:
+                tgts.append((f"opposing {opp[0]['tf']} {opp[0]['kind']}", opp[0]["lo"] if bull else opp[0]["hi"]))
+            tgts = [t for t in tgts if (t[1] > entry if bull else t[1] < entry)]
+            tgts = sorted(tgts, key=lambda t: t[1], reverse=not bull)[:3]
+            sig = {"entry": entry, "sl": sl, "tps": tgts, "risk": risk, "time": ext_t,
+                   "rr": (abs(tgts[-1][1] - entry) / risk) if tgts else None,
+                   "adr_stop": (entry - adr if bull else entry + adr) if adr else None}
+        # Optimal Trade Entry: 62% / 70.5% / 79% retracement of the swing that left the raid
+        ote = None
+        if ext_t is not None:
+            post = m15[m15.index > ext_t]
+            if len(post) >= 2:
+                far = post["high"].max() if bull else post["low"].min()
+                rng = (far - ext) if bull else (ext - far)
+                if rng > 0.15 * (adr or atr(m15) * 4):
+                    lv = lambda f: far - f * rng if bull else far + f * rng
+                    ote = {"62": lv(0.62), "705": lv(0.705), "79": lv(0.79), "swing": far,
+                           "now_in": (lv(0.79) <= p <= lv(0.62)) if bull else (lv(0.62) <= p <= lv(0.79))}
+        if sig and ote:
+            sig["ote"] = ote
+        # state of this side: INVALID / FORMING / ALMOST / VALID / INVALIDATED
+        failed = [txt for txt, ok, r in chk if r and not ok]
+        if not dir_ok:
+            state, msg = "INVALID", "Daily/4H order flow is not " + ("bullish" if bull else "bearish")
+        elif warn:
+            state, msg = "INVALID", warn[0]
+        elif not raid:
+            trig = (min(L["tdo"], L["asia_lo"]) if bull else max(L["tdo"], L["asia_hi"])) if (L["tdo"] and L["asia_lo"]) else None
+            cand = sorted([x for x in arr15 if (x["hi"] < trig if bull else x["lo"] > trig)],
+                          key=lambda x: -x["hi"] if bull else x["lo"])[:1] if trig else []
+            state = "FORMING"
+            msg = (f"{side} setup can form if price {'drops below' if bull else 'rallies above'} {trig:,.2f} "
+                   f"({'opening price / Asian low' if bull else 'opening price / Asian high'})"
+                   + (f" into the 15m {cand[0]['kind']} {cand[0]['lo']:,.2f}–{cand[0]['hi']:,.2f}" if cand else "")
+                   + " with W%R " + ("below -80" if bull else "above -20") + ".") if trig else "Waiting for the opening price / Asian range."
+        elif not req:
+            state, msg = "ALMOST", "Raid done, missing: " + "; ".join(failed)
+        else:
+            state, msg = "VALID", "All required ICT conditions met"
+            if sig and ((bull and m15["low"][m15.index > ext_t].min() < sig["sl"]) or
+                        (not bull and m15["high"][m15.index > ext_t].max() > sig["sl"])):
+                state, msg = "INVALIDATED", "Price traded through the stop – setup failed"
+        grade = "A+" if req and score == len(chk) else "A" if req else "B" if score >= len(chk) - 3 else "—"
+        plans.append({"side": side, "chk": chk, "valid": state == "VALID", "score": score, "n": len(chk), "sig": sig,
+                      "grade": grade, "state": state, "msg": msg, "ote": ote})
+    return plans
+
+
+def swing_plan(bm, arr, L, h1):
+    """ICT swing trading model (hold 1-2 days): MWD sequential decides the side, enter at a 4H (or Daily) PD array
+    nested in a Daily/Weekly array of the same side, execute on the 1H, target the opposing PD array."""
+    m, w, d = bm["1M"], bm["1W"], bm["1D"]
+    p = L["price"]
+    adr = L.get("adr") or atr(h1) * 6
+    if m < 0 and (d < 0 or w < 0):
+        side = "SELL"
+    elif m > 0 and (d > 0 or w > 0):
+        side = "BUY"
+    elif w and d and (w > 0) == (d > 0):
+        side = "BUY" if w > 0 else "SELL"
+    else:
+        return {"state": "INVALID", "side": None, "msg": "MWD not aligned – no holding trade (wait for Monthly/Weekly/Daily sequence)."}
+    bull = side == "BUY"
+    want = "bull" if bull else "bear"
+    entry_arrs = [x for x in arr["4h"] + arr["1D"] if x["side"] == want and "Equal" not in x["kind"]]
+    outer = [x for x in arr["1W"] + arr["1D"] if x["side"] == want]
+    def is_nested(x):
+        return any(o["tf"] != x["tf"] and o["lo"] - 3 * PIP <= x["hi"] and x["lo"] <= o["hi"] + 3 * PIP for o in outer)
+    cands = [x for x in entry_arrs if is_nested(x)] or entry_arrs
+    if bull:
+        cands = sorted([x for x in cands if x["lo"] <= p + 0.1 * adr], key=lambda x: -x["hi"])
+    else:
+        cands = sorted([x for x in cands if x["hi"] >= p - 0.1 * adr], key=lambda x: x["lo"])
+    if not cands:
+        return {"state": "INVALID", "side": side, "msg": f"No 4H/Daily {'discount' if bull else 'premium'} array to {'buy' if bull else 'sell'} from right now."}
+    z = cands[0]
+    nest = is_nested(z)
+    inside = z["lo"] - 0.1 * adr <= p <= z["hi"] + 0.1 * adr
+    rec = h1.tail(12)
+    h1s, _ = bias(h1.tail(80))
+    confirm = (h1s > 0) if bull else (h1s < 0)
+    reacted = ((rec["low"] <= z["hi"]).any() and p > z["hi"] - 0.2 * (z["hi"] - z["lo"] + PIP)) if bull else \
+              ((rec["high"] >= z["lo"]).any() and p < z["lo"] + 0.2 * (z["hi"] - z["lo"] + PIP))
+    sl = (z["lo"] - 0.1 * adr) if bull else (z["hi"] + 0.1 * adr)
+    entry = z["mt"] if "mt" in z else (z["hi"] if bull else z["lo"])
+    risk = abs(entry - sl) or PIP
+    opp = sorted([x for x in arr["1D"] + arr["4h"] + arr["1W"] if x["side"] == ("bear" if bull else "bull") and
+                  "Equal" not in x["kind"] and ((x["lo"] - entry) if bull else (entry - x["hi"])) >= risk],
+                 key=lambda x: (x["lo"] - entry) if bull else (entry - x["hi"]))
+    tps = [(f"opposing {o['tf']} {o['kind']}", o["lo"] if bull else o["hi"]) for o in opp[:3]]
+    plan = {"side": side, "zone": z, "nested": nest, "entry": entry, "sl": sl, "tps": tps, "risk": risk,
+            "rr": (abs(tps[-1][1] - entry) / risk) if tps else None}
+    brk = breaker_warning(h1.resample("1D").agg({"open": "first", "high": "max", "low": "min", "close": "last"}).dropna(), "Daily")
+    if brk and (("AVOID selling" in brk) if not bull else ("AVOID buying" in brk)):
+        return {**plan, "state": "INVALID", "msg": brk}
+    if inside and reacted and confirm:
+        plan.update(state="VALID", msg=f"Price reacted at the {z['tf']} {z['kind']} and the 1H confirms – holding trade valid (1–2 days, to the opposing array).")
+    elif inside:
+        plan.update(state="ALMOST", msg=f"Price is AT the {z['tf']} {z['kind']} – wait for the 1H to turn {'bullish' if bull else 'bearish'} before entering.")
+    else:
+        plan.update(state="FORMING", msg=f"Holding {side} can form when price reaches the {z['tf']} {z['kind']} "
+                                         f"{z['lo']:,.2f}–{z['hi']:,.2f}{' (nested in HTF array)' if nest else ''}.")
+    return plan
+
+
+def ny_expansion(L, m5):
+    """20 Pips Per Day – Trading the New York Expansion (5m timing, target 20 pips fixed, stop 20 pips).
+    BUY: London posted the daily low, 5-day ADR pending, NY (up to 10:00) probes a short-term low formed in the NY open.
+    SELL: mirror with London daily high and a probe of a NY short-term high."""
+    out = []
+    t0 = datetime(L["today"].year, L["today"].month, L["today"].day, tzinfo=NY)
+    ny = m5[(m5.index >= t0.replace(hour=7)) & (m5.index < t0.replace(hour=10))]
+    adr_pending = bool(L.get("adr")) and L["adr_used"] < 100
+    for side in ("BUY", "SELL"):
+        bull = side == "BUY"
+        ext_t = L["lod_t"] if bull else L["hod_t"]
+        london = ext_t is not None and 2 <= ext_t.hour < 7
+        ok_pre = london and adr_pending
+        why = ("London posted the daily " + ("low" if bull else "high")) if london else ("London has NOT posted the daily " + ("low" if bull else "high"))
+        why += " · ADR pending" if adr_pending else " · ADR already reached"
+        if not ok_pre:
+            out.append({"side": side, "state": "INVALID", "msg": "NY expansion 20 pips: " + why})
+            continue
+        if len(ny) < 5:
+            out.append({"side": side, "state": "FORMING", "msg": f"NY expansion {side} (07:00–10:00): {why}. Waiting for New York to "
+                        + ("probe a short-term low." if bull else "probe a short-term high.")})
+            continue
+        sh, sl = swings(ny, 2)
+        pts = sl if bull else sh
+        sig = None
+        for i in pts:
+            lvl = ny["low"].iloc[i] if bull else ny["high"].iloc[i]
+            after = ny.iloc[i + 3:]
+            probe = after[after["low"] < lvl] if bull else after[after["high"] > lvl]
+            if len(probe):
+                k = probe.index[0]
+                back = ny[ny.index >= k]
+                cl = back[back["close"] > lvl] if bull else back[back["close"] < lvl]
+                if len(cl):
+                    e = float(cl["close"].iloc[0])
+                    sig = {"entry": e, "sl": e - 20 * PIP if bull else e + 20 * PIP,
+                           "tp": e + 20 * PIP if bull else e - 20 * PIP, "time": cl.index[0], "level": float(lvl)}
+        if sig:
+            out.append({"side": side, "state": "VALID", "sig": sig,
+                        "msg": f"NY probed the short-term {'low' if bull else 'high'} {sig['level']:,.2f} and closed back – {side} 20 pips."})
+        elif L["now"].hour >= 10:
+            out.append({"side": side, "state": "INVALID", "msg": f"NY expansion {side}: no probe before 10:00 – window passed for today."})
+        else:
+            lvl = (ny["low"].iloc[pts[-1]] if bull else ny["high"].iloc[pts[-1]]) if pts else None
+            out.append({"side": side, "state": "FORMING",
+                        "msg": f"NY expansion {side}: {why}. Setup forms if NY probes the short-term "
+                               + ("low" if bull else "high") + (f" {lvl:,.2f}" if lvl else "") + " (5m timing) before 10:00."})
+    return out
+
+
+# ================================================================ REVERSALS / CONSOLIDATION / SESSIONS
+def near_array(level, arrays, side, tol):
+    return [x for x in arrays if x["side"] == side and x["lo"] - tol <= level <= x["hi"] + tol]
+
+
+def reversals(L, arrays, w1, d1):
+    """The eight reversals that can be effectively traded. Raid + rejection + PD array confluence."""
+    cur = L["cur"]
+    p = L["price"]
+    tol = 0.15 * (L["adr"] or 10)
+    out = []
+
+    def row(name, lvl, side):
+        if lvl is None or not len(cur):
+            out.append((name, None, "n/a", False))
+            return
+        raided = (cur["high"].max() > lvl) if side == "bear" else (cur["low"].min() < lvl)
+        back = (p < lvl) if side == "bear" else (p > lvl)
+        conf = near_array(lvl, arrays, side, tol)
+        stt = ("RAIDED + back inside" if raided and back else "RAIDED, not back yet" if raided else "waiting")
+        ok = raided and back and bool(conf)
+        out.append((name, lvl, stt + (f" · confluence: {conf[0]['tf']} {conf[0]['kind']}" if conf else " · no PD array confluence"), ok))
+
+    row("1. Previous Day's High – raid buy stops & reverse (SELL)", L["pdh"], "bear")
+    row("2. Previous Day's Low – raid sell stops & reverse (BUY)", L["pdl"], "bull")
+    row("3. Intra-Week High – raid buy stops & reverse (SELL)", L["iw_hi"], "bear")
+    row("4. Intra-Week Low – raid sell stops & reverse (BUY)", L["iw_lo"], "bull")
+    pw = w1.iloc[-2] if w1 is not None and len(w1) > 2 else None
+    row("5. Intermediate Term High (previous week or older) – raid & reverse (SELL)", float(pw["high"]) if pw is not None else None, "bear")
+    row("6. Intermediate Term Low (previous week or older) – raid & reverse (BUY)", float(pw["low"]) if pw is not None else None, "bull")
+    t0 = datetime(L["today"].year, L["today"].month, L["today"].day, tzinfo=NY)
+    ny = cur[(cur.index >= t0.replace(hour=7)) & (cur.index < t0.replace(hour=10))]
+    if len(ny) and L["lon_hi"]:
+        if ny["high"].max() > L["lon_hi"] and p < L["lon_hi"]:
+            out.append(("7. New York Session Reversal", L["lon_hi"], "NY raided the London high and reversed lower", True))
+        elif ny["low"].min() < L["lon_lo"] and p > L["lon_lo"]:
+            out.append(("7. New York Session Reversal", L["lon_lo"], "NY raided the London low and reversed higher", True))
+        else:
+            out.append(("7. New York Session Reversal", None, "no NY raid of London high/low yet", False))
+    else:
+        out.append(("7. New York Session Reversal", None, "waiting for 07:00-10:00", False))
+    lc = cur[(cur.index >= t0.replace(hour=10)) & (cur.index < t0.replace(hour=12))]
+    if len(lc) and len(cur[cur.index < t0.replace(hour=10)]):
+        pre = cur[cur.index < t0.replace(hour=10)]
+        up = pre["close"].iloc[-1] > pre["open"].iloc[0]
+        rev = (lc["close"].iloc[-1] < lc["open"].iloc[0]) if up else (lc["close"].iloc[-1] > lc["open"].iloc[0])
+        out.append(("8. London Close Reversal (10:00-12:00)", None,
+                    ("day was UP, London close retracing lower" if up else "day was DOWN, London close retracing higher") if rev else "no London close retracement", rev))
+    else:
+        out.append(("8. London Close Reversal (10:00-12:00)", None, "waiting for 10:00-12:00", False))
+    return out
+
+
+def consolidation(d1, dbias, h4bias, p):
+    """Trading in consolidations: smart money buys under old lows / sells above old highs, fades expansions from EQ."""
+    look = d1.tail(20)
+    hi, lo = float(look["high"].max()), float(look["low"].min())
+    eq = (hi + lo) / 2
+    trend = abs(look["close"].iloc[-1] - look["close"].iloc[0]) / (hi - lo) if hi > lo else 1
+    is_range = trend < 0.35
+    of = dbias + h4bias
+    if of > 0:
+        plan = f"Daily/4H bullish: smart money BUYS the expansion BELOW a short-term low under equilibrium {eq:,.2f} (retail sells that breakout)."
+    elif of < 0:
+        plan = f"Daily/4H bearish: smart money SELLS the expansion ABOVE a short-term high over equilibrium {eq:,.2f} (retail buys that breakout)."
+    else:
+        plan = "Daily/4H order flow mixed: fade moves beyond the old range extremes only."
+    return {"hi": hi, "lo": lo, "eq": eq, "is_range": is_range, "plan": plan,
+            "where": "above EQ (premium)" if p > eq else "below EQ (discount)"}
+
+
+def session_playbook(L, dbias, h4bias, h1_arr, h4_arr, cal):
+    """Bread & butter buy / sell scalps for the Asian, London and New York sessions + ADR rules."""
+    bull = (dbias + h4bias) > 0
+    bear = (dbias + h4bias) < 0
+    now = L["now"]
+    h = now.hour + now.minute / 60
+    adr = L.get("adr")
+    out = []
+    # Asian open
+    if bear and L["gmt0"]:
+        out.append(("Asian Open scalp (bearish)",
+                    f"Short at / just above the 0 GMT open {L['gmt0']:,.2f}. Target 15-20 pips "
+                    f"({L['gmt0'] - 1.5:,.2f} – {L['gmt0'] - 2.0:,.2f}). FULL exit, no second leg, avoid greed."))
+    else:
+        out.append(("Asian Open scalp", "Only when the market is bearish: short at/above the 0 GMT open, 15-20 pips, full exit."))
+    # London
+    if bull:
+        txt = ("Bullish order flow → expect London to form the LOW of the day. "
+               f"After the 00:00 open ({L['tdo']:,.2f}) a protraction lower can be scalped long from the open or just above it before 01:00. " if L["tdo"] else "")
+        txt += "London Judas swing LOWER is the easiest long. 05:00-07:00 retracement into a discount array = long scalp. "
+        txt += "Missed Judas? A 5-minute retracement long to scalp the rest of London to 05:00."
+    elif bear:
+        txt = ("Bearish order flow → expect London to form the HIGH of the day. "
+               f"After the 00:00 open ({L['tdo']:,.2f}) a protraction higher can be scalped short from the open or just below it before 01:00. " if L["tdo"] else "")
+        txt += "London Judas swing HIGHER is the easiest short. 05:00-07:00 retracement into a premium array = short scalp. "
+        txt += "Missed Judas? A 5-minute retracement short to scalp the rest of London to 05:00."
+    else:
+        txt = "Order flow mixed – no London scalp bias."
+    out.append(("London session scalp", txt))
+    # New York
+    tgt_hi = L["lod"] + adr if adr else None
+    tgt_lo = L["hod"] - adr if adr else None
+    if bull:
+        posted = L["lon_lo"] is not None and abs(L["lod"] - L["lon_lo"]) < 1e-9
+        prem = sorted([x for x in h1_arr + h4_arr if x["side"] == "bear" and x["lo"] > L["price"]], key=lambda x: x["lo"])
+        txt = ("London posted the daily LOW ✔ → expect NY open to continue HIGHER" if posted else
+               "London has not posted the daily low yet – once it does, expect NY open to continue HIGHER") + \
+              " unless a HTF premium array was hit intraday or ADR is reached. Buy discount arrays in the NY open killzone (07-10). " \
+              "Use 08:20 CME open to fade the NY Judas swing. "
+        if tgt_hi:
+            txt += f"Targets: 5-day ADR high {tgt_hi:,.2f}"
+        if prem:
+            txt += f" and next {prem[0]['tf']} premium array {prem[0]['lo']:,.2f}"
+        txt += ". If ADR high is hit before 10:00 → take 80% off, leave a small runner."
+    elif bear:
+        posted = L["lon_hi"] is not None and abs(L["hod"] - L["lon_hi"]) < 1e-9
+        disc = sorted([x for x in h1_arr + h4_arr if x["side"] == "bull" and x["hi"] < L["price"]], key=lambda x: -x["hi"])
+        txt = ("London posted the daily HIGH ✔ → expect NY open to continue LOWER" if posted else
+               "London has not posted the daily high yet – once it does, expect NY open to continue LOWER") + \
+              " unless a HTF discount array was hit intraday or ADR is reached. Sell premium arrays in the NY open killzone (07-10). " \
+              "Use 08:20 CME open to fade the NY Judas swing. "
+        if tgt_lo:
+            txt += f"Targets: 5-day ADR low {tgt_lo:,.2f}"
+        if disc:
+            txt += f" and next {disc[0]['tf']} discount array {disc[0]['hi']:,.2f}"
+        txt += ". If ADR low is hit before 10:00 → take 80% off, leave a small runner."
+    else:
+        txt = "Order flow mixed – no NY scalp bias."
+    out.append(("New York session scalp", txt))
+    # IPDA true day open reset
+    if L["tdo"]:
+        stop = f" Stop = 5-day ADR ({adr / PIP:,.0f} pips = ${adr:,.2f})." if adr else ""
+        if bull:
+            out.append(("IPDA True Day Open (0 GMT) reset", f"BUY at the 00:00 open {L['tdo']:,.2f}.{stop}"))
+        elif bear:
+            out.append(("IPDA True Day Open (0 GMT) reset", f"SELL at the 00:00 open + 20 pips = {L['tdo'] + 20 * PIP:,.2f}.{stop}"))
+    # ADR rules
+    if adr:
+        used = L["adr_used"]
+        ny_open = datetime(L["today"].year, L["today"].month, L["today"].day, 8, 20, tzinfo=NY)
+        txt = f"5-day ADR {adr:,.2f} ({adr / PIP:,.0f} pips). Today used {used:.0f}%. ADR does NOT have to fill. "
+        hi_news = False
+        if cal is not None and len(cal):
+            later = cal[(cal["date"] > now) & (cal["date"].dt.date == now.date()) & (cal["impact"] == "High") & (cal["country"] == "USD")]
+            hi_news = len(later) > 0
+        if used >= 100 and now <= ny_open:
+            txt += "ADR filled at/before NY open → " + ("high-impact news later today → ADR likely to be EXCEEDED." if hi_news else "watch for capitulation only on news.")
+        elif used < 100 and h >= 10:
+            txt += "ADR not filled at NY open – a fill during London close (10-12) is ideal."
+        if adr < 60 * PIP:
+            txt += " ADR under 60 pips: a large impulse swing can make the day 2× ADR."
+        txt += (" In some conditions the day only runs ½ ADR; it can run 2× ADR when a long-term trend starts an"
+                " intermediate swing, or when an intermediate swing completes at a HTF array on high-impact news (capitulation).")
+        out.append(("Average Daily Range", txt))
+    return out
+
+
+def day_template(L, dbias, h4bias):
+    """Up close (bullish) / down close (bearish) day: open near low, London first leg, NY continuation, high 10-12."""
+    bull = (dbias + h4bias) >= 0
+    t0 = datetime(L["today"].year, L["today"].month, L["today"].day, tzinfo=NY)
+    steps = []
+    if L["tdo"]:
+        near = abs(L["tdo"] - (L["lod"] if bull else L["hod"])) <= 0.25 * (L["adr"] or 10)
+        steps.append((f"Open {L['tdo']:,.2f} at/near the {'LOW' if bull else 'HIGH'} of the day (small move beyond the open allowed)", near))
+    if L["lon_hi"]:
+        leg = (L["lon_hi"] > L["tdo"]) if (bull and L["tdo"]) else ((L["lon_lo"] < L["tdo"]) if L["tdo"] else False)
+        steps.append((f"London open posts the initial leg {'higher' if bull else 'lower'}", leg))
+    if L["ny_hi"]:
+        cont = (L["ny_hi"] > L["lon_hi"]) if bull else (L["ny_lo"] < L["lon_lo"])
+        steps.append((f"New York open continues {'higher' if bull else 'lower'} to 10:00", cont))
+    ext_t = L["hod_t"] if bull else L["lod_t"]
+    steps.append((f"{'High' if bull else 'Low'} of day forms 10:00-12:00 at 5-day ADR projection",
+                  10 <= ext_t.hour < 12 if ext_t is not None else False))
+    if L["now"].hour >= 12:
+        off = (L["price"] < L["hod"]) if bull else (L["price"] > L["lod"])
+        steps.append((f"Retrace and close off the {'high' if bull else 'low'}", off))
+    return ("Up Close / Bullish Day" if bull else "Down Close / Bearish Day"), steps
+
+
+# ================================================================ UI
+CSS = """
+<style>
+.stApp {background:#05070b;color:#e5e7eb;}
+.block-container {padding:2.6rem 0.8rem 0.5rem 0.8rem;max-width:100%;}
+header[data-testid="stHeader"] {background:#05070b;height:2.2rem;}
+html, body, .stApp, p, label, .stMarkdown {font-size:13px !important;}
+div[data-testid="stVerticalBlock"] {gap:0.4rem;}
+.card {background:linear-gradient(180deg,#0d1118 0%,#090c12 100%);border:1px solid #1c2230;border-radius:10px;padding:9px 11px;margin-bottom:6px;}
+.h {font-size:10px;letter-spacing:1.6px;color:#d4af37;font-weight:700;margin-bottom:5px;text-transform:uppercase;}
+.up {color:#22c55e;} .dn {color:#ef4444;} .mu {color:#7b8494;} .gd {color:#d4af37;}
+.pill {display:inline-block;padding:2px 8px;border-radius:999px;margin:2px 3px 2px 0;font-size:11px;border:1px solid #1f2633;background:#0b0f16;}
+.pill.up {border-color:#14532d;background:#06140b;} .pill.dn {border-color:#5b1414;background:#160707;}
+table.t {width:100%;border-collapse:collapse;font-size:12px;}
+table.t td {padding:2px 4px;border-bottom:1px solid #121722;}
+.prem {background:linear-gradient(90deg,#1a0808,#0d0606);border:1px solid #3b1212;border-radius:8px;padding:6px 8px;}
+.disc {background:linear-gradient(90deg,#071a0e,#050d08);border:1px solid #123b1f;border-radius:8px;padding:6px 8px;}
+.sig {border:1px solid #d4af37;border-radius:10px;padding:10px 12px;background:#0b0a05;}
+</style>
+"""
+
+
+def retr(lo, hi, bull):
+    """Retracement entry zone (62-79%) of a range: bullish measures low->high, bearish high->low."""
+    if lo is None or hi is None:
+        return None
+    r = hi - lo
+    a, b = (hi - 0.62 * r, hi - 0.79 * r) if bull else (lo + 0.62 * r, lo + 0.79 * r)
+    return f"{a:,.2f} – {b:,.2f}"
+
+
+def f2(x):
+    return "—" if x is None else f"{x:,.2f}"
+
+
+def arr_rows(lst, p, cls):
+    if not lst:
+        return "<div class='mu'>none found</div>"
+    r = ""
+    for x in lst:
+        z = f"{x['lo']:,.2f}" if x["lo"] == x["hi"] else f"{x['lo']:,.2f} – {x['hi']:,.2f}"
+        dist = (x["lo"] - p) if x["lo"] > p else (x["hi"] - p)
+        extra = f" · open {x['open']:,.2f} · MT {x['mt']:,.2f}" if "mt" in x else ""
+        r += (f"<tr><td><b>{x['tf']}</b></td><td>{'Bearish' if x['side'] == 'bear' else 'Bullish'} {x['kind']}{extra}</td>"
+              f"<td style='text-align:right'>{z}</td><td style='text-align:right' class='{cls}'>{dist / PIP:+,.0f}p</td></tr>")
+    return f"<table class='t'>{r}</table>"
+
+
+def draw_chart(df, tf, L, prem, disc, show_n, opts, ote=None):
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.82, 0.18], vertical_spacing=0.02)
+    fig.add_trace(go.Candlestick(x=df.index, open=df["open"], high=df["high"], low=df["low"], close=df["close"],
+                                 increasing_line_color="#22c55e", decreasing_line_color="#ef4444",
+                                 increasing_fillcolor="#22c55e", decreasing_fillcolor="#ef4444", name="XAU/USD"), 1, 1)
+    wr = williams_r(df)
+    fig.add_trace(go.Scatter(x=df.index, y=wr, line=dict(color="#d4af37", width=1), name="W%R10"), 2, 1)
+    for y, c in ((-20, "#ef4444"), (-80, "#22c55e")):
+        fig.add_hline(y=y, line=dict(color=c, width=1, dash="dot"), row=2, col=1)
+    x_end = df.index[-1] + (df.index[-1] - df.index[-2]) * 12
+
+    def level(y, txt, color, dash="solid", w=1):
+        if y is None:
+            return
+        fig.add_hline(y=y, line=dict(color=color, width=w, dash=dash), row=1, col=1,
+                      annotation_text=f"{txt} {y:,.2f}", annotation_font_size=9, annotation_font_color=color,
+                      annotation_position="right")
+
+    if opts["levels"]:                      # kept minimal so the chart stays clean
+        level(L["tdo"], "True Day Open", "#e5e7eb", "dash")
+        level(L["pdh"], "PDH", "#f97316")
+        level(L["pdl"], "PDL", "#38bdf8")
+        if L.get("adr"):
+            level(L["adr_hi"], "ADR high", "#d4af37", "dashdot")
+            level(L["adr_lo"], "ADR low", "#d4af37", "dashdot")
+    if opts["asia"] and L["asia_hi"]:
+        t0 = datetime(L["today"].year, L["today"].month, L["today"].day, tzinfo=NY)
+        fig.add_shape(type="rect", x0=t0 - timedelta(hours=4), x1=t0, y0=L["asia_lo"], y1=L["asia_hi"],
+                      fillcolor="rgba(56,189,248,0.12)", line=dict(color="#38bdf8", width=1), row=1, col=1)
+        fig.add_annotation(x=t0 - timedelta(hours=4), y=L["asia_hi"], text="Asian Range", showarrow=False,
+                           font=dict(size=9, color="#38bdf8"), xanchor="left", yanchor="bottom", row=1, col=1)
+    if opts["kz"] and tf in ("1m", "5m", "15m", "30m", "1h"):
+        for d in sorted(set(df.index.date))[-3:]:
+            base = datetime(d.year, d.month, d.day, tzinfo=NY)
+            for nm, a, b, col in (("London KZ", 2, 5, "rgba(212,175,55,0.07)"), ("NY KZ", 7, 10, "rgba(34,197,94,0.07)"),
+                                  ("London Close", 10, 12, "rgba(239,68,68,0.06)"), ("CBDR", 14, 20, "rgba(148,163,184,0.05)")):
+                x0, x1 = base + timedelta(hours=a), base + timedelta(hours=b)
+                if x1 < df.index[0] or x0 > df.index[-1]:
+                    continue
+                fig.add_vrect(x0=x0, x1=x1, fillcolor=col, line_width=0, row=1, col=1,
+                              annotation_text=nm, annotation_position="top left", annotation_font_size=8,
+                              annotation_font_color="#6b7280")
+            fig.add_vline(x=base + timedelta(hours=8, minutes=20), line=dict(color="#334155", width=1, dash="dot"), row=1, col=1)
+    if opts["pd"]:
+        for x in prem + disc:
+            col = "rgba(239,68,68,0.16)" if x["side"] == "bear" else "rgba(34,197,94,0.16)"
+            x0 = max(x["time"], df.index[0])
+            if x["lo"] == x["hi"]:
+                fig.add_shape(type="line", x0=x0, x1=x_end, y0=x["lo"], y1=x["lo"], row=1, col=1,
+                              line=dict(color="#ef4444" if x["side"] == "bear" else "#22c55e", width=1, dash="dot"))
+            else:
+                fig.add_shape(type="rect", x0=x0, x1=x_end, y0=x["lo"], y1=x["hi"], fillcolor=col, line_width=0, row=1, col=1)
+            fig.add_annotation(x=x_end, y=x["hi"], text=f"{x['tf']} {x['kind']}", showarrow=False, xanchor="right",
+                               yanchor="bottom", font=dict(size=8, color="#cbd5e1"), row=1, col=1)
+    if opts.get("ote") and ote:
+        lo_, hi_ = sorted((ote["62"], ote["79"]))
+        fig.add_shape(type="rect", x0=df.index[max(0, len(df) - 40)], x1=x_end, y0=lo_, y1=hi_,
+                      fillcolor="rgba(212,175,55,0.14)", line=dict(color="#d4af37", width=1, dash="dot"), row=1, col=1)
+        fig.add_annotation(x=x_end, y=hi_, text=f"OTE 62-79% · 70.5% {ote['705']:,.2f}", showarrow=False, xanchor="right",
+                           yanchor="bottom", font=dict(size=9, color="#d4af37"), row=1, col=1)
+    n = min(len(df), show_n)
+    ys = df.iloc[-n:]
+    pad = (ys["high"].max() - ys["low"].min()) * 0.12
+    fig.update_layout(height=600, template="plotly_dark", paper_bgcolor="#05070b", plot_bgcolor="#05070b",
+                      margin=dict(l=4, r=70, t=8, b=8), showlegend=False, dragmode="pan", uirevision=tf,
+                      xaxis_rangeslider_visible=False)
+    fig.update_xaxes(range=[df.index[-n], x_end], gridcolor="#0f141d")
+    fig.update_yaxes(side="right", gridcolor="#0f141d")
+    fig.update_yaxes(range=[ys["low"].min() - pad, ys["high"].max() + pad], row=1, col=1)
+    fig.update_yaxes(range=[-105, 5], row=2, col=1)
+    if tf not in ("1D", "1W", "1M"):
+        fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "sun"])])
+    st.plotly_chart(fig, use_container_width=True, config={"scrollZoom": True, "displaylogo": False})
+
+
+def mini_chart(df, tf, show_n):
+    n = min(len(df), max(60, show_n // 2))
+    d = df.iloc[-n:]
+    fig = go.Figure(go.Candlestick(x=d.index, open=d["open"], high=d["high"], low=d["low"], close=d["close"],
+                                   increasing_line_color="#22c55e", decreasing_line_color="#ef4444",
+                                   increasing_fillcolor="#22c55e", decreasing_fillcolor="#ef4444"))
+    fig.update_layout(height=230, template="plotly_dark", paper_bgcolor="#05070b", plot_bgcolor="#05070b",
+                      margin=dict(l=2, r=50, t=4, b=4), showlegend=False, dragmode="pan", uirevision=tf,
+                      xaxis_rangeslider_visible=False)
+    fig.update_xaxes(gridcolor="#0f141d")
+    fig.update_yaxes(side="right", gridcolor="#0f141d")
+    st.plotly_chart(fig, use_container_width=True, config={"scrollZoom": True, "displaylogo": False})
+
+
+BIAS_TFS = ["1M", "1W", "1D", "4h", "3h", "2h", "1h", "30m", "15m", "5m", "1m"]
+MATRIX_TFS = ["1W", "1D", "4h", "1h", "15m"]
+
+CLOCKS = """
+<div id="clk" style="display:flex;gap:14px;justify-content:flex-end;font-family:monospace;font-size:13px;color:#7b8494"></div>
+<script>
+const Z=[["TOKYO","Asia/Tokyo",[9,18]],["LONDON","Europe/London",[8,17]],["NEW YORK","America/New_York",[8,17]]];
+function t(){let h="";for(const [n,z,s] of Z){const d=new Date(new Date().toLocaleString("en-US",{timeZone:z}));
+const on=d.getHours()>=s[0]&&d.getHours()<s[1]&&d.getDay()>0&&d.getDay()<6;
+h+=`<div style="padding:4px 10px;border:1px solid ${on?'#d4af37':'#1c2230'};border-radius:8px;background:#0b0f16">
+<div style="font-size:9px;letter-spacing:1.5px;color:${on?'#d4af37':'#6b7280'}">${n}${on?' ● OPEN':''}</div>
+<div style="color:${on?'#f5f5f5':'#7b8494'};font-size:15px">${d.toTimeString().slice(0,8)}</div></div>`;}
+document.getElementById("clk").innerHTML=h;}t();setInterval(t,1000);
+</script>
+"""
+
+STATE_CLS = {"VALID": "up", "FORMING": "gd", "ALMOST": "gd", "INVALID": "dn", "INVALIDATED": "dn"}
+
+
+def signal_card(pl):
+    s = pl["sig"]
+    bull = pl["side"] == "BUY"
+    tps = ""
+    for i, (n_, v) in enumerate(s["tps"]):
+        rr = abs(v - s["entry"]) / s["risk"]
+        tps += f"<div>TP{i + 1}: <b>{v:,.2f}</b> <span class='mu'>· 1:{rr:.1f} · {n_}</span></div>"
+    ote = s.get("ote")
+    o = (f"<div>OTE zone: <b>{ote['62']:,.2f} – {ote['79']:,.2f}</b> <span class='mu'>(70.5% = {ote['705']:,.2f})</span>"
+         f"{' <span class=gd>← price is in OTE now</span>' if ote['now_in'] else ''}</div>") if ote else ""
+    return (f"<div class='sig'><div style='font-size:15px;font-weight:800' class='{'up' if bull else 'dn'}'>"
+            f"{'🟢' if bull else '🔴'} {pl['side']} XAUUSD · 15 Minutes · Tier {pl['grade']}</div>"
+            f"<div class='mu'>{s['time'].strftime('%a %d %b %H:%M')} ET (New York)</div>"
+            f"<div class='h' style='margin-top:5px'>Trade levels</div>"
+            f"<div>Entry: <b>{s['entry']:,.2f}</b></div>{o}"
+            f"<div>Stop loss: <b>{s['sl']:,.2f}</b> <span class='mu'>(beyond the raid)</span></div>"
+            + (f"<div class='mu'>ICT 5-day ADR stop: {s['adr_stop']:,.2f}</div>" if s["adr_stop"] else "")
+            + tps
+            + (f"<div>Risk-to-reward: <b>1:{s['rr']:.1f}</b></div>" if s["rr"] else "")
+            + "<div class='mu' style='margin-top:4px'>Live data · ICT multi-factor checklist · market structure. You take the decision.</div></div>")
+
+
+def main():
+    st.set_page_config(page_title="SAJID ICT MENTOR", page_icon="🟡", layout="wide", initial_sidebar_state="collapsed")
+    st.markdown(CSS, unsafe_allow_html=True)
+    import streamlit.components.v1 as components
+    h1c, h2c = st.columns([5, 4])
+    h1c.markdown("<div style='font-size:20px;font-weight:800;color:#d4af37;padding-top:6px'>SAJID ICT MENTOR "
+                 "<span class='mu' style='font-size:12px'>XAU/USD · ICT Monthly Mentorship model</span></div>",
+                 unsafe_allow_html=True)
+    with h2c:
+        components.html(CLOCKS, height=58)
+    c1, c2, c3 = st.columns([5, 5, 2])
+    tfs = ["1m", "5m", "15m", "30m", "1h", "2h", "3h", "4h", "1D", "1W"]
+    if hasattr(c1, "segmented_control"):
+        tf = c1.segmented_control("Timeframe", tfs, default="15m", key="tf", label_visibility="collapsed") or "15m"
+    else:
+        tf = c1.radio("Timeframe", tfs, index=2, horizontal=True, key="tf", label_visibility="collapsed")
+    k = c2.columns(5)
+    opts = {"pd": k[0].checkbox("PD arrays", True), "levels": k[1].checkbox("Key levels", True),
+            "asia": k[2].checkbox("Asia", True), "ote": k[3].checkbox("OTE", True), "kz": k[4].checkbox("Killzones", False)}
+    show_n = c3.slider("Candles", 60, 600, 200, 20, label_visibility="collapsed")
+    with st.expander("Your HTF notes (ICT: seasonal tendency, quarterly outlook, interest rates, COT – set by you)"):
+        q1, q2 = st.columns(2)
+        season = {"quarter": q1.selectbox("Current / new quarter expected", ["Not set", "Bullish", "Bearish"], key="q"),
+                  "season": q2.selectbox("Seasonal tendency (not required)", ["Not set", "Bullish", "Bearish"], key="s")}
+
+    @st.fragment(run_every=REFRESH_SEC)
+    def live():
+        try:
+            m15, src = gold("15m")
+            h1, _ = gold("1h")
+            h4, _ = gold("4h")
+            d1, _ = gold("1D")
+            w1, _ = gold("1W")
+            mo, _ = gold("1M")
+        except Exception as e:
+            st.error(f"Price data not available right now ({e}). Retrying…")
+            return
+        L = day_levels(m15, h1)
+        p = L["price"]
+        now = datetime.now(NY)
+
+        # ---------------- bias on every timeframe
+        bmap = {}
+        for t in BIAS_TFS:
+            try:
+                bmap[t] = bias(gold(t)[0])[0]
+            except Exception:
+                bmap[t] = 0
+        pills = "".join(
+            f"<span class='pill {'up' if v > 0 else 'dn' if v < 0 else ''}'>{t} {'▲ Bull' if v > 0 else '▼ Bear' if v < 0 else '• Neutral'}</span>"
+            for t, v in bmap.items())
+        st.markdown(f"<div class='card' style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap'>"
+                    f"<span style='font-size:18px;font-weight:800'>{p:,.2f}</span><span>{pills}</span>"
+                    f"<span class='mu'>NY {now.strftime('%a %H:%M')} · <span class='gd'>{session_now(now)}</span> · {src}</span></div>",
+                    unsafe_allow_html=True)
+
+        # ---------------- analysis
+        frames = {"1M": mo, "1W": w1, "1D": d1, "4h": h4, "1h": h1, "15m": m15}
+        arr = {t: pd_arrays(frames[t], t) + liquidity_pools(frames[t], t) for t in frames}
+        mx = [x for t in MATRIX_TFS for x in arr[t]]
+        htf = arr["1W"] + arr["1D"] + arr["4h"] + arr["1h"]
+        prem, disc, inside = matrix(mx, p)
+        dr = {t: dealing_range(frames[t]) for t in ("1M", "1W", "1D", "4h", "1h")}
+        brk = [breaker_warning(d1, "Daily"), breaker_warning(w1, "Weekly")]
+        plans = entry_plan(L, m15, bmap["1D"], bmap["4h"], arr["1D"], arr["4h"], arr["15m"], arr["1h"], dr["1D"], brk,
+                           L["today"].weekday(), season, arr["1W"])
+        cal = calendar()
+
+        # ---------------- chart (clean) + signal side panel
+        left, right = st.columns([7, 4])
+        with left:
+            ch_df = gold(tf)[0]
+            pool = mx if tf in ("1m", "5m", "15m") else htf
+            pool = [x for x in pool if "Equal" not in x["kind"]]
+            show_p = nearest(pool, p, True, 3)
+            show_d = nearest(pool, p, False, 3)
+            active = next((pl for pl in plans if pl["state"] in ("VALID", "ALMOST") and pl["ote"]), None)
+            st.markdown(f"<div class='mu'>XAU/USD · {tf} · {src} · scroll to zoom, drag to move (zoom is kept on refresh)</div>",
+                        unsafe_allow_html=True)
+            draw_chart(ch_df, tf, L, show_p, show_d, show_n, opts, active["ote"] if active else None)
+            o1, o2 = st.columns(2)
+            for col, inst, nm in ((o1, "DXY", "US Dollar Index (DXY)"), (o2, "XAG", "Silver XAG/USD")):
+                with col:
+                    try:
+                        odf, osrc = other(inst, tf if tf != "1W" else "1D")
+                        ob = {t: bias(other(inst, t)[0])[0] for t in ("1D", "4h", "1h", "15m")}
+                    except Exception as e:
+                        st.markdown(f"<div class='card'><div class='h'>{nm}</div><div class='mu'>not available ({str(e)[:60]})</div></div>",
+                                    unsafe_allow_html=True)
+                        continue
+                    pills_o = "".join(f"<span class='pill {'up' if v > 0 else 'dn' if v < 0 else ''}'>{t} {'▲' if v > 0 else '▼' if v < 0 else '•'}</span>"
+                                      for t, v in ob.items())
+                    if inst == "DXY":
+                        dd = ob["1D"] + ob["4h"]
+                        note = ("Dollar bearish → intermarket supports gold BUYS" if dd < 0 else
+                                "Dollar bullish → intermarket supports gold SELLS" if dd > 0 else "Dollar mixed")
+                    else:
+                        sd = ob["1D"] + ob["4h"]
+                        note = ("Silver bullish – same side as gold buys" if sd > 0 else
+                                "Silver bearish – same side as gold sells" if sd < 0 else "Silver mixed")
+                    st.markdown(f"<div class='card'><div class='h'>{nm} · {osrc}</div><div>{pills_o}</div>"
+                                f"<div class='gd'>{note}</div></div>", unsafe_allow_html=True)
+                    mini_chart(odf, tf, show_n)
+        with right:
+            try:
+                nye = ny_expansion(L, gold("5m")[0])
+            except Exception:
+                nye = []
+            nye_cards = ""
+            for x in nye:
+                if x["state"] == "VALID":
+                    g = x["sig"]
+                    bl = x["side"] == "BUY"
+                    nye_cards += (f"<div class='sig' style='margin-top:6px'><div style='font-weight:800' class='{'up' if bl else 'dn'}'>"
+                                  f"{'🟢' if bl else '🔴'} {x['side']} XAUUSD · NY Expansion · 5 Minutes</div>"
+                                  f"<div class='mu'>{g['time'].strftime('%a %d %b %H:%M')} ET</div>"
+                                  f"<div>Entry: <b>{g['entry']:,.2f}</b></div><div>Stop loss: <b>{g['sl']:,.2f}</b> <span class='mu'>(20 pips)</span></div>"
+                                  f"<div>Target: <b>{g['tp']:,.2f}</b> <span class='mu'>(20 pips fixed · 1:1)</span></div></div>")
+            alerts = [pl for pl in plans if pl["state"] in ("FORMING", "ALMOST")] + \
+                     [{"side": x["side"], "state": "FORMING", "msg": x["msg"]} for x in nye if x["state"] == "FORMING"]
+            st.markdown("<div class='card'><div class='h'>⏳ Setup alerts · forming</div>"
+                        + ("".join(f"<div style='margin-bottom:4px'><b class='{'up' if pl['side'] == 'BUY' else 'dn'}'>{pl['side']}</b> "
+                                   f"<span class='gd'>[{pl['state']}]</span> {pl['msg']}</div>" for pl in alerts)
+                           or "<div class='mu'>No setup forming right now.</div>") + "</div>", unsafe_allow_html=True)
+            valid = [pl for pl in plans if pl["state"] == "VALID" and pl["sig"]]
+            st.markdown("<div class='card'><div class='h'>✅ Valid entries</div>"
+                        + ("".join(signal_card(pl) for pl in valid) + nye_cards or
+                           "<div class='mu'>No validated setup – waiting for HTF direction, raid of the opening price / Asian range, 15m PD array and sentiment.</div>")
+                        + "</div>", unsafe_allow_html=True)
+            bad = [pl for pl in plans if pl["state"] in ("INVALID", "INVALIDATED")] + [x for x in nye if x["state"] == "INVALID"]
+            st.markdown("<div class='card'><div class='h'>⛔ Invalid entries</div>"
+                        + ("".join(f"<div><b class='dn'>{pl['side']}</b> – {pl['msg']}</div>" for pl in bad)
+                           or "<div class='mu'>None</div>") + "</div>", unsafe_allow_html=True)
+            sp = swing_plan(bmap, arr, L, h1)
+            sbody = f"<div><span class='{STATE_CLS.get(sp['state'], '')}'>[{sp['state']}]</span> {sp['msg']}</div>"
+            if sp.get("zone") and sp["state"] != "INVALID":
+                bull_ = sp["side"] == "BUY"
+                sbody += (f"<div class='sig' style='margin-top:5px'><div style='font-weight:800' class='{'up' if bull_ else 'dn'}'>"
+                          f"{'🟢' if bull_ else '🔴'} HOLDING {sp['side']} XAUUSD · 4H / 1H · hold 1–2 days</div>"
+                          f"<div>Entry: <b>{sp['entry']:,.2f}</b> <span class='mu'>({sp['zone']['tf']} {sp['zone']['kind']}"
+                          f"{' · mean threshold' if 'mt' in sp['zone'] else ''}{' · nested' if sp['nested'] else ''})</span></div>"
+                          f"<div>Stop loss: <b>{sp['sl']:,.2f}</b> <span class='mu'>(beyond the array)</span></div>"
+                          + "".join(f"<div>TP{i + 1}: <b>{v:,.2f}</b> <span class='mu'>· 1:{abs(v - sp['entry']) / sp['risk']:.1f} · {n_}</span></div>"
+                                    for i, (n_, v) in enumerate(sp["tps"]))
+                          + "</div>")
+            st.markdown(f"<div class='card'><div class='h'>📅 Holding trades · swing model (1H / 4H)</div>{sbody}</div>",
+                        unsafe_allow_html=True)
+            seq = " → ".join(f"<span class='{'up' if bmap[t] > 0 else 'dn' if bmap[t] < 0 else ''}'>{t}</span>" for t in ("1M", "1W", "1D", "4h"))
+            st.markdown(f"<div class='card'><div class='h'>HTF sequence · MWD</div>"
+                        f"<div>Search PD arrays {seq} → <b class='gd'>execute 1H / 15m</b></div>"
+                        f"<div style='margin-top:4px'>{mwd_text(bmap['1M'], bmap['1W'], bmap['1D'])}</div>"
+                        + "".join(f"<div class='dn' style='margin-top:3px'>⚠ {b}</div>" for b in brk if b) + "</div>",
+                        unsafe_allow_html=True)
+            lt, when = last_traded(htf, h1.tail(120))
+            if lt:
+                st.markdown(f"<div class='card'><div class='h'>Last PD array traded to</div>"
+                            f"<div>{lt['tf']} {'Bearish' if lt['side'] == 'bear' else 'Bullish'} {lt['kind']} "
+                            f"({lt['lo']:,.2f}) · {when.strftime('%a %H:%M')}</div>"
+                            f"<div class='gd'>→ opposite spectrum sought next: "
+                            f"{'DISCOUNT arrays below' if lt['side'] == 'bear' else 'PREMIUM arrays above'}</div></div>",
+                            unsafe_allow_html=True)
+
+        # ---------------- PD array matrix + HTF key levels
+        m1, m2, m3 = st.columns(3)
+        m1.markdown(f"<div class='prem'><div class='h' style='color:#ef4444'>Premium PD arrays · sell zones above</div>"
+                    f"{arr_rows(prem, p, 'dn')}</div>", unsafe_allow_html=True)
+        m2.markdown(f"<div class='disc'><div class='h' style='color:#22c55e'>Discount PD arrays · buy zones below</div>"
+                    f"{arr_rows(disc, p, 'up')}</div>", unsafe_allow_html=True)
+        poi = []
+        if len(mo) > 2:
+            poi += [("Previous month high", float(mo["high"].iloc[-2])), ("Previous month low", float(mo["low"].iloc[-2]))]
+        if len(w1) > 2:
+            poi += [("Previous week high", float(w1["high"].iloc[-2])), ("Previous week low", float(w1["low"].iloc[-2]))]
+        poi += [("Previous day high", L["pdh"]), ("Previous day low", L["pdl"])]
+        for t in ("1W", "1D", "4h"):
+            up_ = [x for x in prem if x["tf"] == t][:1]
+            dn_ = [x for x in disc if x["tf"] == t][:1]
+            poi += [(f"{t} POI above · {x['kind']}", x["lo"]) for x in up_] + [(f"{t} POI below · {x['kind']}", x["hi"]) for x in dn_]
+        for t in ("1W", "1D", "4h"):
+            r = dr[t]
+            poi.append((f"{t} equilibrium 50% ({r['zone']})", r["eq"]))
+        poi = sorted([x for x in poi if x[1] is not None], key=lambda x: -x[1])
+        rows = "".join(f"<tr><td class='{'dn' if v > p else 'up'}'>{n_}</td><td style='text-align:right'>{v:,.2f}</td>"
+                       f"<td style='text-align:right' class='mu'>{(v - p) / PIP:+,.0f}p</td></tr>" for n_, v in poi)
+        m3.markdown(f"<div class='card'><div class='h'>HTF key levels · points of interest</div><table class='t'>{rows}</table></div>",
+                    unsafe_allow_html=True)
+        if inside:
+            st.markdown("<div class='card'><div class='h'>Price is trading inside</div>"
+                        + ", ".join(f"{x['tf']} {'Bearish' if x['side'] == 'bear' else 'Bullish'} {x['kind']}" for x in inside)
+                        + "</div>", unsafe_allow_html=True)
+
+        # ---------------- entry checklists
+        e1, e2 = st.columns(2)
+        for col, pl in zip((e1, e2), plans):
+            items = "".join(f"<div>{'✅' if ok else ('❌' if req else '▫️')} {txt}{' <span class=mu>(required)</span>' if req else ''}</div>"
+                            for txt, ok, req in pl["chk"])
+            ote = pl["ote"]
+            o = (f"<div style='margin-top:4px'>Optimal Trade Entry (62–79%): <b>{ote['62']:,.2f} – {ote['79']:,.2f}</b>"
+                 f"{' · <span class=gd>price in OTE</span>' if ote['now_in'] else ''}</div>") if ote else ""
+            tg = ""
+            if pl["sig"] and pl["sig"]["tps"]:
+                tg = "<div style='margin-top:4px'>How far it can go: " + " → ".join(f"{v:,.2f} <span class='mu'>({n_})</span>" for n_, v in pl["sig"]["tps"]) + "</div>"
+            col.markdown(f"<div class='card'><div class='h'>{pl['side']} checklist · {pl['score']}/{pl['n']} · "
+                         f"<span class='{STATE_CLS[pl['state']]}'>{pl['state']}</span></div>{items}{o}{tg}</div>",
+                         unsafe_allow_html=True)
+
+        # ---------------- weekly profile + daily expectations
+        wp = weekly_profile(L, bmap["1W"] or bmap["1D"], prem, disc, arr["1D"])
+        wk_rows = "".join(f"<tr><td>{r['day']}</td><td>O {r['open']:,.2f}</td><td>H {r['high']:,.2f}</td><td>L {r['low']:,.2f}</td>"
+                          f"<td>C {r['close']:,.2f}</td></tr>" for r in wp["rows"])
+        exp = "".join(f"<tr><td style='white-space:nowrap'><b class='{'gd' if d == wp['today'] else ''}'>{d}{' ◀ today' if d == wp['today'] else ''}</b></td><td>{t}</td></tr>"
+                      for d, t in wp["expect"].items())
+        fib = wp["fib"]
+        w1c, w2c = st.columns(2)
+        w1c.markdown(f"<div class='card'><div class='h'>Weekly range profile</div>"
+                     f"<div class='gd' style='font-size:14px;font-weight:700'>{wp['profile']}</div>"
+                     f"<div class='mu'>High of week so far: {wp['hi_day']} · low of week so far: {wp['lo_day']} · "
+                     f"Mon–Wed consolidation: {'yes' if wp['consolid'] else 'no'}</div>"
+                     + "".join(f"<div style='margin-top:3px'>{n_}</div>" for n_ in wp["notes"])
+                     + (f"<div style='margin-top:3px'>Midweek rally projection (fulcrum {fib['fulcrum']:,.2f}): 1.27 = {fib['1.27']:,.2f} · 1.68 = {fib['1.68']:,.2f}</div>"
+                        if fib and (bmap["1W"] or bmap["1D"]) > 0 else "")
+                     + f"<table class='t' style='margin-top:4px'>{wk_rows}</table></div>", unsafe_allow_html=True)
+        w2c.markdown(f"<div class='card'><div class='h'>What to expect each day</div>"
+                     f"<table class='t'>{exp or '<tr><td>Weekly bias neutral – wait for direction</td></tr>'}</table></div>",
+                     unsafe_allow_html=True)
+
+        # ---------------- day template + sessions
+        name, steps = day_template(L, bmap["1D"], bmap["4h"])
+        s1, s2 = st.columns(2)
+        s1.markdown(f"<div class='card'><div class='h'>Today's candle · {name} (open · Judas · high/low · close)</div>"
+                    + "".join(f"<div>{'✅' if ok else '▫️'} {t}</div>" for t, ok in steps) + "</div>", unsafe_allow_html=True)
+        pb = session_playbook(L, bmap["1D"], bmap["4h"], arr["1h"], arr["4h"], cal)
+        s2.markdown("<div class='card'><div class='h'>Session playbook · Asia · London · New York</div>"
+                    + "".join(f"<div style='margin-bottom:4px'><b class='gd'>{a}:</b> {b}</div>" for a, b in pb) + "</div>",
+                    unsafe_allow_html=True)
+
+        # ---------------- reversals + consolidation
+        rv = reversals(L, htf + arr["15m"], w1, d1)
+        cs = consolidation(d1, bmap["1D"], bmap["4h"], p)
+        r1, r2 = st.columns(2)
+        r1.markdown("<div class='card'><div class='h'>Eight reversals that can be traded</div><table class='t'>"
+                    + "".join(f"<tr><td>{'✅' if ok else '▫️'} {n_}</td><td style='text-align:right'>{f2(lv_)}</td></tr>"
+                              f"<tr><td colspan=2 class='mu' style='padding-left:22px'>{s_}</td></tr>" for n_, lv_, s_, ok in rv)
+                    + "</table><div class='mu'>Never trade a raid alone – PD array confluence is required.</div></div>",
+                    unsafe_allow_html=True)
+        r2.markdown(f"<div class='card'><div class='h'>Trading in consolidations</div>"
+                    f"<div>20-day range {cs['lo']:,.2f} – {cs['hi']:,.2f} · equilibrium {cs['eq']:,.2f} · price {cs['where']}</div>"
+                    f"<div>{'Market is RANGING (consolidation)' if cs['is_range'] else 'Market is trending (no clean consolidation)'}</div>"
+                    f"<div style='margin-top:4px'>{cs['plan']}</div>"
+                    f"<div class='mu' style='margin-top:4px'>Retail buys the previous low, sells the previous high and chases breakouts from EQ. "
+                    f"Smart money buys under the old low, sells above the old high and fades expansions from EQ.</div></div>",
+                    unsafe_allow_html=True)
+
+        # ---------------- news / fundamentals + daily framework & liquidity
+        n1, n2, n3 = st.columns(3)
+        if cal is not None and len(cal):
+            wk = cal[(cal["country"] == "USD") & (cal["impact"].isin(["High", "Medium"]))].sort_values("date")
+            rows = ""
+            for _, r in wk.iterrows():
+                past = r["date"] < now
+                rows += (f"<tr style='opacity:{0.45 if past else 1}'><td>{r['date'].strftime('%a %H:%M')}</td>"
+                         f"<td class='{'dn' if r['impact'] == 'High' else 'gd'}'>{r['impact']}</td><td>{r['title']}</td>"
+                         f"<td class='mu'>F {r.get('forecast', '') or '–'} · P {r.get('previous', '') or '–'}</td></tr>")
+            n1.markdown(f"<div class='card'><div class='h'>📰 USD news this week · CPI · PPI · NFP · FOMC (NY time)</div>"
+                        f"<table class='t'>{rows}</table></div>", unsafe_allow_html=True)
+        else:
+            n1.markdown("<div class='card'><div class='h'>📰 USD news</div><div class='mu'>Calendar feed not reachable right now.</div></div>",
+                        unsafe_allow_html=True)
+        lv = [("IPDA True Day Open (00:00)", L["tdo"]), ("0 GMT open", L["gmt0"]), ("Sunday open", L["sunday_open"]),
+              ("Asian range high", L["asia_hi"]), ("Asian range low", L["asia_lo"]),
+              ("CBDR high / low", None if not L["cbdr_hi"] else f"{L['cbdr_hi']:,.2f} / {L['cbdr_lo']:,.2f} ({(L['cbdr_hi'] - L['cbdr_lo']) / PIP:,.0f}p)"),
+              ("Prev day NY session high", L["pny_hi"]), ("Prev day NY session low", L["pny_lo"]),
+              (("Bullish: prev day LOW→HIGH retracement 62–79%" if (bmap["1D"] + bmap["4h"]) >= 0 else
+                "Bearish: prev day HIGH→LOW retracement 62–79%"), retr(L["pdl"], L["pdh"], (bmap["1D"] + bmap["4h"]) >= 0)),
+              (("Bullish: prev NY session LOW→HIGH retracement 62–79%" if (bmap["1D"] + bmap["4h"]) >= 0 else
+                "Bearish: prev NY session HIGH→LOW retracement 62–79%"), retr(L["pny_lo"], L["pny_hi"], (bmap["1D"] + bmap["4h"]) >= 0)),
+              ("Intra-week high", L["iw_hi"]), ("Intra-week low", L["iw_lo"]),
+              ("5-day ADR", None if not L.get("adr") else f"${L['adr']:,.2f} ({L['adr'] / PIP:,.0f}p) · used {L['adr_used']:.0f}%"),
+              ("ADR projected high / low", None if not L.get("adr") else f"{L['adr_hi']:,.2f} / {L['adr_lo']:,.2f}")]
+        rows = "".join(f"<tr><td>{a}</td><td style='text-align:right'>{b if isinstance(b, str) else f2(b)}</td></tr>" for a, b in lv)
+        n2.markdown(f"<div class='card'><div class='h'>Daily range framework (NY time)</div><table class='t'>{rows}</table></div>",
+                    unsafe_allow_html=True)
+        liq = [x for x in htf if "Equal" in x["kind"] or x["kind"] in ("Old High", "Old Low")]
+        liq = dedupe_levels(liq)
+        bsl = sorted([x for x in liq if x["side"] == "bear" and x["lo"] > p], key=lambda x: x["lo"])[:5]
+        ssl = sorted([x for x in liq if x["side"] == "bull" and x["hi"] < p], key=lambda x: -x["hi"])[:5]
+        lq = "".join(f"<tr><td class='dn'>Buy-side · {x['tf']} {x['kind']}</td><td style='text-align:right'>{x['lo']:,.2f}</td></tr>" for x in bsl)
+        lq += "".join(f"<tr><td class='up'>Sell-side · {x['tf']} {x['kind']}</td><td style='text-align:right'>{x['hi']:,.2f}</td></tr>" for x in ssl)
+        n3.markdown(f"<div class='card'><div class='h'>Liquidity · buy stops above · sell stops below</div><table class='t'>{lq}</table></div>",
+                    unsafe_allow_html=True)
+
+        with st.expander("ICT rule book used by this dashboard"):
+            st.markdown(RULES)
+        st.markdown(f"<div class='mu' style='text-align:center'>New York time · {now.strftime('%Y-%m-%d %H:%M:%S')} · "
+                    f"gold pip = $0.10 · refresh {REFRESH_SEC}s · SAJID ICT MENTOR v1</div>", unsafe_allow_html=True)
+
+    live()
+
+
+RULES = """
+**Bias** – Monthly, Weekly, Daily (MWD) and 4H decide direction. Highest importance: Daily or 4H order flow.
+Sell premium arrays nested in higher-timeframe premium arrays; buy discount arrays nested in higher-timeframe discount arrays.
+Avoid selling if Daily (or Weekly) just made a lower low and rejected (bullish breaker); mirror for buys.
+
+**PD Array Matrix** – Premium: old high, rejection block, bearish OB, FVG, liquidity void, bearish breaker, bearish mitigation block.
+Discount: the bullish mirror. The arrays traded to most recently point to the opposite spectrum next.
+
+**HTF sequence** – Search arrays Monthly → Weekly → Daily → 4H, execute on 1H. Shorts from premium, scout the opposing discount array as target.
+
+**Weekly profiles** – Classic Tuesday High of Week (bearish), Wednesday Low of Week (bullish), Consolidation Thursday Reversal (news ~14:00 NY, turtle soup),
+Consolidation Midweek Rally (fib 1.27 / 1.68). Sunday opening price filter.
+
+**Daily range** – Asian range 20:00–00:00 NY, IPDA true day open 00:00 NY, London killzone, 08:20 CME open, New York, London close, CBDR.
+
+**Day-trade entries (Sentiment Effect)** – BUY: daily/4H discount array in play, room to the opposing premium array, price drops below the opening price
+and the Asian range low into a 15m discount array, leaves fast, 10-period Williams %R most bearish. SELL: mirror. Shorts ideally Mon–Wed, CBDR < 40 pips.
+
+**True day open reset** – Buy at 0 GMT open; sell at 0 GMT open + 20 pips; 5-day ADR as stop.
+
+**Reversals** – PDH, PDL, intra-week high/low, intermediate-term high/low, NY session, London close. Raid + PD array confluence only.
+
+**Consolidations** – Smart money buys under old lows, sells above old highs, fades expansions from equilibrium.
+
+**Scalps** – Asian open (bearish, 15–20 pips, full exit), London (Judas swing, 05–07 retrace, 5m retrace until 05:00), New York (CME 08:20 Judas fade,
+targets 5-day ADR + next 4H/1H array, 80% off if ADR before 10:00).
+
+**20 pips per day – New York expansion** – up to 10:00 NY: BUY after NY probes a short-term low formed in the NY open while London
+posted the daily low and the 5-day ADR is pending (SELL mirror). 5-minute timing, target 20 pips fixed, stop 20 pips ($2 / $2 on gold).
+
+**ADR** – does not have to fill; can be half or twice ADR; filled before NY open + high-impact news later = likely exceeded.
+"""
+
+if __name__ == "__main__" and st is not None:
+    main()
