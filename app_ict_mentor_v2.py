@@ -1287,6 +1287,151 @@ def hold_card(pl, best):
     return r + f"<div class='mu'>{note}</div></div>"
 
 
+# ================================================================ GRADE B ENTRIES: sweep -> structure shift -> FVG -> retrace
+B_MAX_AGE = {"15m": 32, "5m": 36}      # bars since the shift; older setups are dropped
+
+
+def b_levels(L):
+    """Named liquidity: (name, level, side it is swept for, time from which the level is complete)."""
+    t0 = datetime(L["today"].year, L["today"].month, L["today"].day, tzinfo=NY)
+    d0 = t0 - timedelta(hours=6)
+    raw = [("previous day low", L["pdl"], True, d0), ("previous day high", L["pdh"], False, d0),
+           ("intra-week low", L["iw_lo"], True, d0), ("intra-week high", L["iw_hi"], False, d0),
+           ("Asian low", L["asia_lo"], True, t0), ("Asian high", L["asia_hi"], False, t0),
+           ("London low", L["lon_lo"], True, t0 + timedelta(hours=5)),
+           ("London high", L["lon_hi"], False, t0 + timedelta(hours=5))]
+    return [x for x in raw if x[1] is not None]
+
+
+def b_find(df, tf, bull, L, targets):
+    """Most advanced (then most recent) setup of one side on one timeframe. Sweep, shift and gap use completed candles
+    only; the live candle is used for the stop, the retracement and the target."""
+    d = df.tail(260)
+    if len(d) < 40:
+        return None
+    o, h, l, c = (d[k].values.astype(float) for k in ("open", "high", "low", "close"))
+    if not bull:                                   # mirror prices so that one set of rules serves both sides
+        o, h, l, c = -o, -l, -h, -c
+    sg = 1 if bull else -1
+    n, idx = len(d), d.index
+    m = n - 1                                      # bars 0..m-1 are completed
+    age = B_MAX_AGE[tf]
+    sh = [i for i in range(2, m - 2) if h[i] == h[i - 2:i + 3].max()]
+    sl = [i for i in range(2, m - 2) if l[i] == l[i - 2:i + 3].min()]
+    named = [(nm, sg * v, t) for nm, v, b, t in b_levels(L) if b == bull]
+    p, best = c[-1], None
+    for i in range(m - 1, max(m - 1 - age - 24, 12), -1):
+        if l[i] > l[i - 3:].min():                 # the raid low must still hold, otherwise the stop is gone
+            continue
+        # 1. liquidity sweep: an untouched level is broken (at most 8 bars before the extreme) and reclaimed
+        swept = None
+        for nm, v, t in named:
+            past = [k for k in range(n) if idx[k] >= t and k <= i and l[k] < v]
+            if past and past[0] >= i - 8 and idx[0] <= t and l[i] == l[past[0]:i + 1].min():
+                swept = (nm, v)
+                break
+        if swept is None:
+            for k in reversed([k for k in sl if k + 2 < i]):
+                past = [q for q in range(k + 1, i + 1) if l[q] < l[k]]
+                if past and past[0] >= i - 8 and l[i] == l[past[0]:i + 1].min():
+                    swept = (f"{tf} swing {'low' if bull else 'high'}", l[k])
+                    break
+        if swept is None or not (c[i:m] > swept[1]).any():
+            continue
+        x = {"tf": tf, "side": "BUY" if bull else "SELL", "stage": 1, "swept": swept[0], "swept_lvl": sg * swept[1],
+             "time": idx[i], "state": "FORMING"}
+        # 2. structure shift: a close through the last swing before the raid
+        ref = [k for k in sh if k < i]
+        if ref:
+            x["need"] = sg * h[ref[-1]]
+            brk_ = [k for k in range(i + 1, m) if c[k] > h[ref[-1]]]
+            if brk_ and m - 1 - brk_[0] <= age:
+                b = brk_[0]
+                x.update(stage=2, shift=idx[b], shift_lvl=sg * h[ref[-1]])
+                # 3. where to enter: the fair value gap left by the shift, otherwise the order block (last opposite candle)
+                zones = [(h[g - 2], l[g], g, "FVG") for g in range(min(b + 2, m - 1), i + 1, -1)
+                         if l[g] - h[g - 2] >= 3 * PIP and c[g:].min() > h[g - 2]][:1]
+                if not zones:
+                    zones = [(l[j], h[j], b, "Order Block") for j in range(b - 1, max(i - 4, 0), -1)
+                             if c[j] < o[j] and h[j] < c[b] and c[b:].min() > l[j]][:1]
+                for lo, hi, g, zn in zones:
+                    entry, stop = hi, l[i] - 3 * PIP
+                    risk = entry - stop
+                    tg = sorted([(sg * v, nm) for nm, v in targets if sg * v >= entry + risk])
+                    if not tg:
+                        x["why"] = "no liquidity target at 1R or more"
+                        break
+                    tp = tg[0]
+                    # 4. retracement into the gap
+                    back = [k for k in range(g + 1, n) if l[k] <= entry]
+                    if h[g:].max() >= tp[0]:
+                        x["why"] = "the target was already reached – setup finished"
+                        break
+                    st_ = "WAIT" if not back else "ENTRY" if p <= entry + 0.25 * risk else "RUNNING"
+                    x.update(stage=3, state=st_, zone=zn, fvg=tuple(sorted((sg * lo, sg * hi))), entry=sg * entry, sl=sg * stop,
+                             tp=sg * tp[0], tp_name=tp[1], rr=(tp[0] - entry) / risk)
+                    break
+        if best is None or x["stage"] > best["stage"]:
+            best = x
+        if best["stage"] == 3:
+            break
+    return best
+
+
+def b_setups(L, m15, m5, arr, plans, bmap, brk):
+    """Grade B: the entry model alone (sweep, 15m/5m shift, FVG, retrace) without needing the higher timeframes.
+    Nothing here changes the full checklist (grade A)."""
+    out = []
+    for pl in plans:
+        bull = pl["side"] == "BUY"
+        if pl["state"] == "VALID":                 # the full setup is already shown
+            continue
+        want = "bear" if bull else "bull"
+        tg = [(nm, v) for nm, v, b, _ in b_levels(L) if b != bull]
+        if L.get("adr"):
+            tg.append(("5-day ADR " + ("high" if bull else "low"), L["adr_hi"] if bull else L["adr_lo"]))
+        tg += [(f"{x['tf']} {x['kind']}", x["lo"] if bull else x["hi"]) for t in ("15m", "1h", "4h", "1D") for x in arr[t]
+               if x["side"] == want]
+        found = [x for x in (b_find(m15, "15m", bull, L, tg), b_find(m5, "5m", bull, L, tg)) if x]
+        if not found:
+            out.append({"side": pl["side"], "stage": 0, "state": "NONE"})
+            continue
+        rank = {"ENTRY": 0, "WAIT": 1, "RUNNING": 2, "FORMING": 3}
+        x = min(found, key=lambda x: (rank[x["state"]], -x["stage"]))
+        s = 1 if bull else -1
+        warn = [f"{nm} is {'bearish' if bull else 'bullish'}" for nm, t in (("Daily", "1D"), ("4H", "4h")) if bmap[t] * s < 0]
+        warn += [w for w in brk if w and ("AVOID buying" if bull else "AVOID selling") in w]
+        x["warn"] = warn
+        out.append(x)
+    return out
+
+
+def b_card(x):
+    bull = x["side"] == "BUY"
+    cl, hl = ("up", "low") if bull else ("dn", "high")
+    if x["stage"] < 3:
+        if x["stage"] == 0:
+            t = f"no {hl} swept yet"
+        elif x["stage"] == 1:
+            t = f"✅ {x['tf']} swept the {x['swept']} {x['swept_lvl']:,.2f} · waiting for the {x['tf']} structure shift"
+            t += f" (close {'above' if bull else 'below'} {x['need']:,.2f})" if x.get("need") else ""
+        else:
+            t = f"✅ sweep ✅ {x['tf']} shift · " + (x.get("why") or "no open FVG or order block to enter from")
+        return f"<div style='margin-top:4px'><b class='{cl}'>{x['side']}</b> <span class='mu'>{t}</span></div>"
+    head = {"ENTRY": "PRICE IS AT THE ENTRY", "WAIT": f"WAIT for the pullback to {x['entry']:,.2f}",
+            "RUNNING": "ALREADY MOVED · do not chase"}[x["state"]]
+    return (f"<div class='sig' style='margin-top:6px;border-style:dashed'>"
+            f"<div style='font-size:14px;font-weight:800' class='{cl}'>{'🟢' if bull else '🔴'} {x['side']} XAUUSD · {x['tf']} · Tier B</div>"
+            f"<div class='gd'><b>{head}</b></div>"
+            f"<div class='mu'>Shift {x['shift'].strftime('%a %d %b %H:%M')} ET (New York)</div>"
+            f"<div>✅ Swept the {x['swept']} {x['swept_lvl']:,.2f}</div><div>✅ {x['tf']} shift through {x['shift_lvl']:,.2f}</div>"
+            f"<div>✅ {x['zone']} {x['fvg'][0]:,.2f} – {x['fvg'][1]:,.2f}</div>"
+            f"<div>Entry: <b>{x['entry']:,.2f}</b> · Stop loss: <b>{x['sl']:,.2f}</b></div>"
+            f"<div>TP1 only: <b>{x['tp']:,.2f}</b> <span class='mu'>· 1:{x['rr']:.1f} · {x['tp_name']}</span></div>"
+            + "".join(f"<div class='dn'>⚠ {w}</div>" for w in x["warn"])
+            + "<div class='mu' style='margin-top:4px'>RISKY · first target only. You take the decision.</div></div>")
+
+
 # ================================================================ UI
 CSS = """
 <style>
@@ -1335,7 +1480,7 @@ def arr_rows(lst, p, cls):
     return f"<table class='t'>{r}</table>"
 
 
-def draw_chart(df, tf, L, prem, disc, show_n, opts, ote=None, piv=None, cme=None):
+def draw_chart(df, tf, L, prem, disc, show_n, opts, ote=None, piv=None, cme=None, bset=()):
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.82, 0.18], vertical_spacing=0.02)
     fig.add_trace(go.Candlestick(x=df.index, open=df["open"], high=df["high"], low=df["low"], close=df["close"],
                                  increasing_line_color="#22c55e", decreasing_line_color="#ef4444",
@@ -1409,6 +1554,17 @@ def draw_chart(df, tf, L, prem, disc, show_n, opts, ote=None, piv=None, cme=None
                       fillcolor="rgba(212,175,55,0.14)", line=dict(color="#d4af37", width=1, dash="dot"), row=1, col=1)
         fig.add_annotation(x=x_end, y=hi_, text=f"OTE 62-79% · 70.5% {ote['705']:,.2f}", showarrow=False, xanchor="right",
                            yanchor="bottom", font=dict(size=9, color="#d4af37"), row=1, col=1)
+    for x in (bset if opts.get("b") else ()):
+        if x["state"] not in ("ENTRY", "WAIT"):
+            continue
+        cb_ = "#22c55e" if x["side"] == "BUY" else "#ef4444"
+        xb = min(max(x["shift"], df.index[0]), df.index[-1])
+        for y0_, y1_, fc in ((x["entry"], x["tp"], "rgba(34,197,94,0.13)"), (x["entry"], x["sl"], "rgba(239,68,68,0.13)")):
+            fig.add_shape(type="rect", x0=xb, x1=x_end, y0=min(y0_, y1_), y1=max(y0_, y1_), fillcolor=fc, line_width=0, row=1, col=1)
+        for nm, y_, c_ in ((f"B {x['side']} entry", x["entry"], cb_), ("B stop", x["sl"], "#ef4444"), ("B TP1", x["tp"], "#22c55e")):
+            fig.add_shape(type="line", x0=xb, x1=x_end, y0=y_, y1=y_, line=dict(color=c_, width=2, dash="dash"), row=1, col=1)
+            fig.add_annotation(x=xb, y=y_, text=f"{nm} {y_:,.2f}", showarrow=False, xanchor="right", yanchor="middle",
+                               font=dict(size=10, color=c_), row=1, col=1)
     n = min(len(df), show_n)
     ys = df.iloc[-n:]
     pad = (ys["high"].max() - ys["low"].min()) * 0.12
@@ -1495,10 +1651,11 @@ def main():
         tf = c1.segmented_control("Timeframe", tfs, default="15m", key="tf", label_visibility="collapsed") or "15m"
     else:
         tf = c1.radio("Timeframe", tfs, index=2, horizontal=True, key="tf", label_visibility="collapsed")
-    k = c2.columns(7)
+    k = c2.columns(8)
     opts = {"pd": k[0].checkbox("PD arrays", True), "levels": k[1].checkbox("Key levels", True),
             "asia": k[2].checkbox("Asia", True), "ote": k[3].checkbox("OTE", True), "kz": k[4].checkbox("Killzones", False),
-            "piv": k[5].checkbox("Pivots", False), "cme": k[6].checkbox("8:20 1m", False)}
+            "piv": k[5].checkbox("Pivots", False), "cme": k[6].checkbox("8:20 1m", False),
+            "b": k[7].checkbox("B setups", True)}
     show_n = c3.slider("Candles", 60, 600, 200, 20, label_visibility="collapsed")
     with st.expander("Your HTF notes (ICT: seasonal tendency, quarterly outlook, interest rates, COT – set by you)"):
         q1, q2 = st.columns(2)
@@ -1547,6 +1704,11 @@ def main():
         plans = entry_plan(L, m15, bmap["1D"], bmap["4h"], arr["1D"], arr["4h"], arr["15m"], arr["1h"], dr["1D"], brk,
                            L["today"].weekday(), season, arr["1W"])
         cal = calendar()
+        bset, b_err = [], ""
+        try:
+            bset = b_setups(L, m15, gold("5m")[0], arr, plans, bmap, brk)
+        except Exception as e:
+            b_err = str(e)[:60]
 
         # ---------------- chart (clean) + signal side panel
         left, right = st.columns([7, 4])
@@ -1566,7 +1728,7 @@ def main():
                     cme = cme_rule(gold("1m")[0], L)
                 except Exception as e:
                     cme = {"level": None, "state": "ERROR", "msg": f"1m data not available ({str(e)[:60]})"}
-            draw_chart(ch_df, tf, L, show_p, show_d, show_n, opts, active["ote"] if active else None, piv, cme)
+            draw_chart(ch_df, tf, L, show_p, show_d, show_n, opts, active["ote"] if active else None, piv, cme, bset)
             o1, o2 = st.columns(2)
             for col, inst, nm in ((o1, "DXY", "US Dollar Index (DXY)"), (o2, "XAG", "Silver XAG/USD")):
                 with col:
@@ -1629,6 +1791,13 @@ def main():
                         + ("".join(signal_card(pl) for pl in valid) + nye_cards or
                            "<div class='mu'>No validated setup – waiting for HTF direction, raid of the opening price / Asian range, 15m PD array and sentiment.</div>")
                         + "</div>", unsafe_allow_html=True)
+            try:
+                bs = "".join(b_card(x) for x in bset) if not b_err else f"<div class='mu'>Not available right now ({b_err})</div>"
+            except Exception as e:
+                bs = f"<div class='mu'>Not available right now ({str(e)[:60]})</div>"
+            st.markdown("<div class='card'><div class='h'>⚠️ Grade B entries · risky</div>"
+                        "<div class='mu'>Sweep + 15m/5m shift + FVG or order block. Higher timeframes may not agree.</div>"
+                        + (bs or "<div class='mu'>Full setup is active – see Valid entries.</div>") + "</div>", unsafe_allow_html=True)
             bad = [pl for pl in plans if pl["state"] in ("INVALID", "INVALIDATED")] + [x for x in nye if x["state"] == "INVALID"]
             st.markdown("<div class='card'><div class='h'>⛔ Invalid entries</div>"
                         + ("".join(f"<div><b class='dn'>{pl['side']}</b> – {pl['msg']}</div>" for pl in bad)
