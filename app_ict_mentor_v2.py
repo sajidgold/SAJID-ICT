@@ -1065,6 +1065,228 @@ def cme_rule(m1, L):
     return {"level": lvl, "state": "FORMING", "msg": f"08:20 CME level {lvl:,.2f}. " + (side or "No Judas move away from it yet.")}
 
 
+# ================================================================ HOLDING TRADES (v3): both sides, discount <-> premium
+HOLD_MAX_H = 48                  # a holding trade is kept 2 trading days at most
+HOLD_MIN_RR = 1.5
+HOLD_ORDER = {"VALID": 0, "ALMOST": 1, "FORMING": 2, "FAR": 3, "SKIP": 4, "AVOID": 5}
+
+
+def travel_stats(h1, dist, bull, horizon=HOLD_MAX_H):
+    """From the loaded 1H history: how often did price travel `dist` in this direction within `horizon` hours,
+    and the median hours it took when it did. A plain base rate, not a win rate."""
+    c, x = h1["close"].values, (h1["high"] if bull else h1["low"]).values
+    n = len(c) - horizon
+    if n < 50 or dist <= 0:
+        return None, None
+    w = np.lib.stride_tricks.sliding_window_view(x[1:], horizon)[:n]
+    hit = (w >= c[:n, None] + dist) if bull else (w <= c[:n, None] - dist)
+    ok = hit.any(axis=1)
+    return float(ok.mean() * 100), (float(np.median(hit[ok].argmax(axis=1) + 1)) if ok.any() else None)
+
+
+def hold_range(h1, days=5):
+    """High / low / equilibrium of the last 5 trading days: below 50% = discount, above = premium."""
+    td = np.array([tday(t) for t in h1.index])
+    r = h1[np.isin(td, sorted(set(td))[-days:])]
+    hi, lo = float(r["high"].max()), float(r["low"].min())
+    return {"hi": hi, "lo": lo, "eq": (hi + lo) / 2}
+
+
+def next_pool(h1, bull, ref):
+    """Nearest 1H swing low below (BUY) / swing high above (SELL) whose stops are still untaken."""
+    d = h1.tail(160)
+    sh, sl = swings(d, 2)
+    h, l = d["high"].values, d["low"].values
+    if bull:
+        v = [l[k] for k in sl if l[k] < ref and l[k + 1:].min(initial=np.inf) > l[k]]
+        return float(max(v)) if v else None
+    v = [h[k] for k in sh if h[k] > ref and h[k + 1:].max(initial=-np.inf) < h[k]]
+    return float(min(v)) if v else None
+
+
+def hold_trigger(h1, bull, rg, arrs, adr):
+    """Discount / premium PD array touched -> 1H structure shift -> fair value gap, on completed 1H candles of the last
+    36 hours. A liquidity sweep is a bonus for holding trades, not a requirement."""
+    d = h1.iloc[:-1].tail(160)
+    o_, h, l, c = (d[k].values for k in ("open", "high", "low", "close"))
+    n = len(d)
+    if n < 60:
+        return None
+    s = n - 36
+    i = s + int(l[s:].argmin() if bull else h[s:].argmax())
+    ext = float(l[i] if bull else h[i])
+    if (ext > rg["eq"]) if bull else (ext < rg["eq"]):
+        return None                                                   # extreme is not in discount / premium
+    sh, sl = swings(d, 2)
+    pools = [k for k in (sl if bull else sh) if k <= i - 3 and
+             ((l[k] > ext and l[k + 1:i].min(initial=np.inf) >= l[k]) if bull else
+              (h[k] < ext and h[k + 1:i].max(initial=-np.inf) <= h[k]))]
+    swept = (float(l[pools[-1]]) if bull else float(h[pools[-1]])) if pools else None
+    zone = [x for x in arrs if x["time"] < d.index[i] and x["lo"] - 0.1 * adr <= ext <= x["hi"] + 0.1 * adr]
+    if not zone and swept is None:
+        return None                                                   # neither a PD array nor liquidity was reached
+    t = {"ext": ext, "time": d.index[i], "swept": swept, "zone": zone[0] if zone else None,
+         "shift": None, "fvg": None}
+    ref = [k for k in (sh if bull else sl) if k < i]
+    if ref:
+        lvl = h[ref[-1]] if bull else l[ref[-1]]
+        brk_ = [k for k in range(i + 1, n) if (c[k] > lvl if bull else c[k] < lvl)]
+        if brk_:
+            t["shift"], t["shift_lvl"] = d.index[brk_[0]], float(lvl)
+            for k in range(n - 1, i + 1, -1):                         # latest gap left by the move, not closed through
+                if bull and l[k] > h[k - 2] and c[k:].min() > h[k - 2]:
+                    t["fvg"] = (float(h[k - 2]), float(l[k]))
+                    break
+                if not bull and h[k] < l[k - 2] and c[k:].max() < l[k - 2]:
+                    t["fvg"] = (float(h[k]), float(l[k - 2]))
+                    break
+    return t
+
+
+def holding_plans(bm, arr, L, h1, brk, dxy=0):
+    """BUY from discount up to premium and SELL from premium down to discount, both searched every refresh.
+    Monthly/Weekly/Daily/4H direction only labels a side with or against the trend, it no longer hides one."""
+    p = L["price"]
+    adr = L.get("adr") or atr(h1) * 6
+    rg = hold_range(h1)
+    score = sum(np.sign(bm.get(t, 0)) for t in ("1W", "1D", "4h"))
+    out = []
+    for side in ("BUY", "SELL"):
+        bull = side == "BUY"
+        want, other_ = ("bull", "bear") if bull else ("bear", "bull")
+        half = "discount" if bull else "premium"
+        ent = lambda x: x["mt"] if "mt" in x else (x["hi"] if bull else x["lo"])
+        big = [x for t in ("1W", "1D", "4h", "1h") for x in arr[t] if x["side"] == want and x["hi"] > x["lo"]]
+        small = [x for x in arr["15m"] if x["hi"] > x["lo"] and any(b["lo"] <= x["hi"] and x["lo"] <= b["hi"] for b in big)]
+        # small timeframe entries count only when nested in a bigger array of the same side
+        pool = [x for x in arr["1W"] + arr["1D"] + arr["4h"] + arr["1h"] + small
+                if x["side"] == want and x["hi"] - x["lo"] <= 0.75 * adr and (ent(x) < rg["eq"] if bull else ent(x) > rg["eq"])]
+        edge = rg["lo"] if bull else rg["hi"]
+        pool.append({"tf": "1D", "kind": "5-day Low (sell stops)" if bull else "5-day High (buy stops)", "side": want,
+                     "lo": edge, "hi": edge, "time": h1.index[0]})
+        opp = [(f"{x['tf']} {x['kind']}", x["lo"] if bull else x["hi"]) for t in ("1W", "1D", "4h", "1h") for x in arr[t]
+               if x["side"] == other_ and ((x["lo"] > rg["eq"]) if bull else (x["hi"] < rg["eq"]))]
+        opp.append(("5-day high" if bull else "5-day low", rg["hi"] if bull else rg["lo"]))
+
+        def build(entry, sl):
+            risk = max(abs(entry - sl), PIP)
+            d_ = lambda v: (v - entry) if bull else (entry - v)
+            far = sorted([t for t in opp if d_(t[1]) >= HOLD_MIN_RR * risk], key=lambda t: d_(t[1]))
+            if not far:
+                return {"entry": entry, "sl": sl, "risk": risk, "tps": [], "rr": None, "pct": None, "times": []}
+            main_, tps = far[0], []
+            if risk <= d_(rg["eq"]) < d_(main_[1]) - PIP:
+                tps.append(("equilibrium 50%", rg["eq"]))                       # shortest hold
+            tps.append((f"{'premium' if bull else 'discount'} · {main_[0]}", main_[1]))
+            pct = travel_stats(h1, d_(main_[1]), bull)[0]
+            for n_, v in reversed(far[1:]):                                   # longest hold: farthest big array still realistic
+                if n_[:2] in ("1W", "1D", "4h", "5-") and d_(v) > 1.3 * d_(main_[1]) and (travel_stats(h1, d_(v), bull)[0] or 0) >= 25:
+                    tps.append((f"{'premium' if bull else 'discount'} · {n_}", v))
+                    break
+            return {"entry": entry, "sl": sl, "risk": risk, "tps": tps, "rr": d_(main_[1]) / risk, "pct": pct,
+                    "times": [travel_stats(h1, d_(v), bull)[1] for _, v in tps]}
+
+        def zone_levels(z):
+            flat = z["lo"] == z["hi"]
+            e = ent(z)
+            b = (0.25 if flat else 0.1) * adr
+            return e, (z["lo"] - b if bull else z["hi"] + b)
+
+        trend = "with" if (score > 0) == bull and score else "against" if score else "mixed"
+        warn = next((b for b in brk if b and ("AVOID buying" if bull else "AVOID selling") in b), None)
+        trig = hold_trigger(h1, bull, rg, [x for x in pool if x["lo"] != x["hi"]], adr)
+        plan = None
+        if trig and trig["shift"] is not None:
+            sl = trig["ext"] - 0.1 * adr if bull else trig["ext"] + 0.1 * adr
+            alive = p > sl if bull else p < sl
+            gap = trig["fvg"]
+            entry = (gap[1] if bull else gap[0]) if gap else p
+            b = build(entry, sl)
+            done = b["tps"] and ((p >= b["tps"][0][1]) if bull else (p <= b["tps"][0][1]))
+            if alive and b["rr"] and not done and ((entry < rg["eq"]) if bull else (entry > rg["eq"])):
+                z = {"tf": "1h", "kind": "Fair Value Gap", "lo": gap[0], "hi": gap[1]} if gap else (trig["zone"] or {"tf": "1h", "kind": "sweep", "lo": trig["ext"], "hi": trig["ext"]})
+                away = (p - entry) if bull else (entry - p)
+                base = f"{half.capitalize()} {trig['zone']['tf'] + ' ' + trig['zone']['kind'] if trig['zone'] else 'liquidity'} reached, 1H structure shifted {'up' if bull else 'down'}"
+                if gap and away <= 0.1 * adr:
+                    stt, msg = "VALID", f"{base}, and price is back at the 1H fair value gap. You decide the entry."
+                elif gap:
+                    stt, msg = "ALMOST", f"{base}. Wait for price to retrace to {entry:,.2f}, do not chase."
+                else:
+                    stt, msg = "ALMOST", f"{base}. No fair value gap yet, wait for one."
+                plan = {**b, "zone": z, "state": stt, "msg": msg, "swept": trig["swept"], "shift": True}
+        if plan is None:
+            ahead = [x for x in pool if ((x["lo"] <= p) if bull else (x["hi"] >= p))]
+            cands = []
+            for z in ahead:
+                e, sl = zone_levels(z)
+                if (p <= sl) if bull else (p >= sl):
+                    continue
+                cands.append((max(0.0, (p - z["hi"]) if bull else (z["lo"] - p)), z, build(e, sl)))
+            good = sorted([x for x in cands if x[2]["rr"]], key=lambda x: x[0])
+            if not good:
+                out.append({"side": side, "state": "SKIP", "trend": trend, "warn": warn, "range": rg, "tps": [],
+                            "msg": f"No {half} zone gives at least 1:{HOLD_MIN_RR} to the other side of the 5-day range."})
+                continue
+            dist, z, b = good[0]
+            zt = f"{z['tf']} {z['kind']} " + (f"{z['lo']:,.2f}" if z["lo"] == z["hi"] else f"{z['lo']:,.2f}–{z['hi']:,.2f}")
+            if dist > adr:
+                stt, msg = "FAR", f"Nearest usable {half} zone is {zt}, more than one average day away. Not a trade for today."
+            elif dist > 0:
+                stt, msg = "FORMING", f"Wait for price to reach {half} at {zt} ({dist:,.2f} away), then {"take the hold there" if trend == "with" else "a 1H shift"}."
+            else:
+                now_ = build(p, zone_levels(z)[1])
+                if trend == "with" and z["lo"] <= p <= z["hi"] and now_["rr"] and ((p < rg["eq"]) if bull else (p > rg["eq"])):
+                    b, stt = now_, "VALID"
+                    msg = f"Price is inside the {half} {zt} and the higher-timeframe bias agrees. You decide the entry."
+                else:
+                    stt, msg = "ALMOST", f"Price is at {half} {zt}, but the bias is not with it. Wait for a 1H shift {'up' if bull else 'down'}."
+            plan = {**b, "zone": z, "state": stt, "msg": msg, "swept": trig["swept"] if trig else None, "shift": False}
+        if warn:
+            plan["state"], plan["msg"] = "AVOID", warn
+        elif plan["pct"] is not None and plan["pct"] < 10:
+            plan["state"], plan["msg"] = "FAR", (f"Target is too far for {HOLD_MAX_H} hours: gold moved that far only "
+                                                 f"{plan['pct']:.0f}% of the time recently.")
+        plan["pool"] = None if plan["swept"] else next_pool(h1, bull, min(p, plan["entry"]) if bull else max(p, plan["entry"]))
+        plan["dxy"] = "" if not dxy else "agrees" if (dxy < 0) == bull else "disagrees"
+        out.append({"side": side, "trend": trend, "warn": warn, "range": rg, **plan})
+    rank = {"with": 0, "mixed": 1, "against": 2}
+    return sorted(out, key=lambda x: (HOLD_ORDER[x["state"]], not x.get("swept"), rank[x["trend"]]))   # swept side first
+
+
+def hold_time(h):
+    return f"{h:.0f} hour{'s' if round(h) != 1 else ''}" if h < 20 else "1 day" if h < 32 else "2 days"
+
+
+def hold_card(pl, best):
+    bull = pl["side"] == "BUY"
+    path = "discount → premium" if bull else "premium → discount"
+    col = {"VALID": "up", "ALMOST": "gd", "FORMING": "gd"}.get(pl["state"], "mu")
+    r = (f"<div class='{'sig' if best else 'card'}' style='margin-top:5px'><div style='font-weight:800' class='{'up' if bull else 'dn'}'>"
+         f"{'🟢' if bull else '🔴'} HOLD {pl['side']} · {path} <span class='{col}'>[{pl['state']}]</span></div><div>{pl['msg']}</div>")
+    if pl["tps"] and pl.get("rr") and pl["state"] in ("VALID", "ALMOST", "FORMING"):
+        r += f"<div>Entry: <b>{pl['entry']:,.2f}</b> · Stop: <b>{pl['sl']:,.2f}</b> <span class='mu'>({pl['risk'] / PIP:,.0f} pips)</span></div>"
+        r += "".join(f"<div>TP{i + 1}: <b>{v:,.2f}</b> <b class='gd'>{abs(v - pl['entry']) / PIP:,.0f} pips</b> <span class='mu'>· 1:{abs(v - pl['entry']) / pl['risk']:.1f} · {n_}{' · hold ~' + hold_time(pl['times'][i]) if pl['times'][i] else ''}</span></div>"
+                     for i, (n_, v) in enumerate(pl["tps"]))
+        if pl["pct"] is not None:
+            r += (f"<div class='mu'>Gold moved as far as the main target within {HOLD_MAX_H}h {pl['pct']:.0f}% of the time recently (not a win rate)</div>")
+        if pl["swept"]:
+            r += f"<div class='up'><b>💧 AFTER SWEEP</b> · liquidity at {pl['swept']:,.2f} already taken (stronger)</div>"
+        else:
+            r += "<div class='gd'><b>➡ WITHOUT SWEEP</b> · price can run from here without one (weaker)"
+            if pl["pool"]:
+                past = (pl["pool"] <= pl["sl"]) if bull else (pl["pool"] >= pl["sl"])
+                r += (f". Stops still resting at {pl['pool']:,.2f}: price may take them first"
+                      + (", which would also hit this stop" if past else ""))
+            r += "</div>"
+        r += (f"<div>✅ {'Discount' if bull else 'Premium'} zone · {'✅' if pl['trend'] == 'with' else '▫️'} HTF bias · "
+              f"{'✅' if pl['shift'] else '▫️'} 1H shift · {'✅' if pl['swept'] else '▫️'} sweep</div>")
+    note = {"with": "With the Weekly/Daily/4H direction", "against": "AGAINST the Weekly/Daily/4H direction: riskier, TP1 first",
+            "mixed": "Weekly/Daily/4H direction is mixed"}[pl["trend"]]
+    if pl.get("dxy"):
+        note += f" · dollar {pl['dxy']}"
+    return r + f"<div class='mu'>{note}</div></div>"
+
+
 # ================================================================ UI
 CSS = """
 <style>
@@ -1411,20 +1633,19 @@ def main():
             st.markdown("<div class='card'><div class='h'>⛔ Invalid entries</div>"
                         + ("".join(f"<div><b class='dn'>{pl['side']}</b> – {pl['msg']}</div>" for pl in bad)
                            or "<div class='mu'>None</div>") + "</div>", unsafe_allow_html=True)
-            sp = swing_plan(bmap, arr, L, h1)
-            sbody = f"<div><span class='{STATE_CLS.get(sp['state'], '')}'>[{sp['state']}]</span> {sp['msg']}</div>"
-            if sp.get("zone") and sp["state"] != "INVALID":
-                bull_ = sp["side"] == "BUY"
-                sbody += (f"<div class='sig' style='margin-top:5px'><div style='font-weight:800' class='{'up' if bull_ else 'dn'}'>"
-                          f"{'🟢' if bull_ else '🔴'} HOLDING {sp['side']} XAUUSD · 4H / 1H · hold 1–2 days</div>"
-                          f"<div>Entry: <b>{sp['entry']:,.2f}</b> <span class='mu'>({sp['zone']['tf']} {sp['zone']['kind']}"
-                          f"{' · mean threshold' if 'mt' in sp['zone'] else ''}{' · nested' if sp['nested'] else ''})</span></div>"
-                          f"<div>Stop loss: <b>{sp['sl']:,.2f}</b> <span class='mu'>(beyond the array)</span></div>"
-                          + "".join(f"<div>TP{i + 1}: <b>{v:,.2f}</b> <span class='mu'>· 1:{abs(v - sp['entry']) / sp['risk']:.1f} · {n_}</span></div>"
-                                    for i, (n_, v) in enumerate(sp["tps"]))
-                          + "</div>")
-            st.markdown(f"<div class='card'><div class='h'>📅 Holding trades · swing model (1H / 4H)</div>{sbody}</div>",
-                        unsafe_allow_html=True)
+            try:
+                dxs = sum(np.sign(bias(other("DXY", t)[0])[0]) for t in ("1D", "4h"))
+            except Exception:
+                dxs = 0
+            holds = holding_plans(bmap, arr, L, h1, brk, dxs)
+            rg = holds[0]["range"]
+            pos = (p - rg["lo"]) / (rg["hi"] - rg["lo"]) * 100 if rg["hi"] > rg["lo"] else 50
+            live_ = [x for x in holds if x["state"] in ("VALID", "ALMOST", "FORMING")]
+            st.markdown("<div class='card'><div class='h'>📅 Holding trades · BUY and SELL · hours to 2 days</div>"
+                        f"<div class='mu'>5-day range {rg['lo']:,.2f} – {rg['hi']:,.2f} · price is in "
+                        f"<b class='{'up' if pos < 50 else 'dn'}'>{'DISCOUNT' if pos < 50 else 'PREMIUM'}</b> ({pos:.0f}%)</div>"
+                        + ("" if live_ else "<div class='gd'>No holding trade right now. Waiting is the right call.</div>")
+                        + "".join(hold_card(x, bool(live_) and x is live_[0]) for x in holds) + "</div>", unsafe_allow_html=True)
             seq = " → ".join(f"<span class='{'up' if bmap[t] > 0 else 'dn' if bmap[t] < 0 else ''}'>{t}</span>" for t in ("1M", "1W", "1D", "4h"))
             st.markdown(f"<div class='card'><div class='h'>HTF sequence · MWD</div>"
                         f"<div>Search PD arrays {seq} → <b class='gd'>execute 1H / 15m</b></div>"
