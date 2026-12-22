@@ -1461,13 +1461,41 @@ def _store():
 rec_store = _store if st is None else st.cache_resource(show_spinner=False)(_store)
 
 
-def rec_frame(df, m5v, T, p):
+TF_LEN = {"15m": timedelta(minutes=15), "1h": timedelta(hours=1), "4h": timedelta(hours=4), "1D": timedelta(days=1),
+          "1W": timedelta(days=7), "1M": timedelta(days=31)}
+
+
+def own_weeks(d1, month=False):
+    """Weekly (or monthly) candles built from the daily ones, so they come from the same feed. Sunday belongs to the new week."""
+    day = (d1.index + timedelta(hours=6)).tz_localize(None).normalize()      # 18:00 New York starts the next day
+    day = day.where(day.weekday < 5, day + pd.to_timedelta(7 - day.weekday, unit="D"))
+    key = day.to_period("M") if month else day - pd.to_timedelta(day.weekday, unit="D")
+    g = d1.assign(t=d1.index).groupby(np.asarray(key))
+    w = g.agg(open=("open", "first"), high=("high", "max"), low=("low", "min"), close=("close", "last"), t=("t", "first"))
+    return w.set_index("t").rename_axis(None)
+
+
+def still_there(m15, h1, t, tf, v, up, end=None):
+    """False once any candle after the level was made traded through it. The feed's 4h / daily candle that is still
+    forming can be missing, so this is checked on the 1h and 15m candles."""
+    for df in (h1, m15):
+        z = df[df.index >= t + TF_LEN[tf]]
+        z = z if end is None else z[z.index < end]
+        if len(z) and (z["high"].max() > v if up else z["low"].min() < v):
+            return False
+    return True
+
+
+def rec_frame(df, m5v, T, p, tf):
     """The chart as it looked at time T: completed candles plus the candle that was still forming."""
     k = df.index.searchsorted(T, side="right") - 1
     if k < 0:
         return df.iloc[:0]
     s = df.index[k]
+    if T >= s + TF_LEN[tf]:                              # that candle is finished: the forming one comes from 5m
+        k, s = k + 1, s + TF_LEN[tf]
     a = m5v.iloc[m5v.index.searchsorted(s):]
+    s = a.index[0] if len(a) else T
     row = [a["open"].iloc[0], max(a["high"].max(), p), min(a["low"].min(), p), p] if len(a) else [p] * 4
     return pd.concat([df.iloc[max(0, k - 520):k], pd.DataFrame([row], columns=["open", "high", "low", "close"], index=[s])])
 
@@ -1478,13 +1506,13 @@ def rec_signals(S, T, m5, fr):
     p = float(v["close"].iloc[-1])
     flat = pd.DataFrame([[p] * 4], columns=v.columns, index=[T])
     m5v = pd.concat([v, flat])
-    m15 = rec_frame(fr["15m"], v, T, p)
+    m15 = rec_frame(fr["15m"], v, T, p, "15m")
     m15 = m15[m15.index >= T - timedelta(days=8)]
-    h1 = rec_frame(fr["1h"], v, T, p)
+    h1 = rec_frame(fr["1h"], v, T, p, "1h")
     L = day_levels(m15, h1.tail(400))
     q = T.floor("15min")
     if S["memo"].get("q") != q:
-        f = {"15m": m15, "1h": h1, **{t: rec_frame(fr[t], v, T, p) for t in ("4h", "1D", "1W")}}
+        f = {"15m": m15, "1h": h1, **{t: rec_frame(fr[t], v, T, p, t) for t in ("4h", "1D", "1W")}}
         S["memo"] = {"q": q, "f": f, "arr": {t: pd_arrays(x, t) + liquidity_pools(x, t) for t, x in f.items()},
                      "bmap": {t: bias(f[t])[0] for t in ("1D", "4h")}, "dr": dealing_range(f["1D"]),
                      "brk": [breaker_warning(f["1D"], "Daily"), breaker_warning(f["1W"], "Weekly")]}
@@ -1557,12 +1585,17 @@ def record_update(src, budget=6.0):
         return box["by_src"].get(src)
     try:
         m5n, s5 = gold("5m")
-        fr, same = {}, s5 == src
-        for t in ("1h", "4h", "1D", "1W"):
+        fr = {}
+        fr["1h"], s1 = gold("1h")
+        same = s5 == src and s1 == src
+        for t, rule in (("4h", "4h"), ("1D", "1D")):
             fr[t], s_ = gold(t)
-            same = same and s_ == src
+            if s_ != src:                                # that timeframe came from another feed: build it from 1h
+                fr[t] = _resample(fr["1h"], rule)
+        fr["1W"] = own_weeks(fr["1D"])
         S = box["by_src"].get(src)
         if not same:                                     # never mix prices of two feeds in one trade
+            LAST_ERR["record"] = f"5m: {s5} · 1h: {s1} · 15m: {src}"
             return S
         if S is None or m5n.index[0] > S["m5"].index[-1]:
             long = gold_5m_long(src)
@@ -1601,7 +1634,7 @@ def record_update(src, budget=6.0):
 def record_card(S):
     head = "<div class='card'><div class='h'>🏆 Win / loss counter</div>"
     if not S:
-        return head + "<div class='mu'>Waiting for price history…</div></div>"
+        return head + f"<div class='mu'>Waiting for price history… {LAST_ERR.get('record', '')}</div></div>"
 
     def line(name, d, op, bold=False):
         w = sum(x["st"] == "WIN" for x in d)
@@ -1652,6 +1685,12 @@ def reach_chance(h1, L, now, dists):
     return [100 * float(np.mean(np.array(ups if d > 0 else dns) >= abs(d))) for d in dists], len(days)
 
 
+def prev_week(w1, L):
+    """Last finished week: this week's candle may or may not be in the data yet."""
+    w = w1[w1.index < L["week"].index[0] - timedelta(days=2)] if len(L["week"]) else w1.iloc[:-1]
+    return w.iloc[-1] if len(w) else None
+
+
 def liquidity_targets(L, arr, w1, m15, h1, bm, now):
     p, raw = L["price"], []
     cur = L["cur"]
@@ -1660,13 +1699,16 @@ def liquidity_targets(L, arr, w1, m15, h1, bm, now):
         if len(z) and (z["low"].min() < v if low else z["high"].max() > v):
             continue                                          # stops already taken
         raw.append((v, nm[0].upper() + nm[1:], 0))
-    if len(w1) > 2:
-        for v, nm, hit in ((float(w1["high"].iloc[-2]), "Previous week high", w1["high"].iloc[-1] > w1["high"].iloc[-2]),
-                           (float(w1["low"].iloc[-2]), "Previous week low", w1["low"].iloc[-1] < w1["low"].iloc[-2])):
-            if not hit:
+    wk = prev_week(w1, L)
+    if wk is not None:
+        for v, nm, up in ((float(wk["high"]), "Previous week high", True), (float(wk["low"]), "Previous week low", False)):
+            if still_there(m15, h1, wk.name, "1W", v, up):
                 raw.append((v, nm, 0))
     for t in ("1D", "4h", "1h", "15m"):
         for x in arr[t]:
+            if ("Equal" in x["kind"] or x["kind"] in ("Old High", "Old Low")) and \
+                    not still_there(m15, h1, x["time"], t, x["lo"], x["side"] == "bear"):
+                continue
             if "Equal" in x["kind"]:
                 raw.append((x["lo"], f"{t} equal {'highs' if x['side'] == 'bear' else 'lows'}", 1))
             elif x["kind"] in ("Old High", "Old Low") and t != "15m":
@@ -1693,7 +1735,7 @@ def liquidity_targets(L, arr, w1, m15, h1, bm, now):
             "bias": {k: "bullish" if bm[k] > 0 else "bearish" if bm[k] < 0 else "neutral" for k in ("1D", "4h")}}
 
 
-def htf_pools(frames, p):
+def htf_pools(frames, p, m15, h1):
     """Bigger timeframe pools still untaken: buy stops above resistance / equal highs, sell stops below support / equal lows."""
     res = {}
     for up in (True, False):
@@ -1708,6 +1750,8 @@ def htf_pools(frames, p):
             for i in sw:
                 if v[i] <= sg * p or v[i + 1:].max(initial=-np.inf) > v[i]:
                     continue                                                # below price or stops already taken
+                if not still_there(m15, h1, df.index[i], t, sg * v[i], up):
+                    continue
                 hits = sum(v[i] - tol <= v[k] <= v[i] for k in sw)
                 if not any(abs(sg * v[i] - x["lvl"]) <= max(tol, 10 * PIP) for x in out):
                     out.append({"tf": t, "lvl": sg * v[i], "hits": hits})
@@ -1727,13 +1771,13 @@ def htf_html(pools, p):
             + a + "<tr><td class='gd' colspan=3><b>── price ──</b></td></tr>" + b + "</table>")
 
 
-def swept_today(L, w1, frames):
+def swept_today(L, w1, frames, m15, h1):
     """Liquidity within one average day range of today's open that existed before it was traded to: taken or still there."""
     cur, d0 = L["cur"], datetime(L["today"].year, L["today"].month, L["today"].day, tzinfo=NY) - timedelta(hours=6)
     op, reach = float(cur["open"].iloc[0]), L.get("adr") or 0
     raw = [(v, nm[0].upper() + nm[1:], not low, t) for nm, v, low, t in b_levels(L)]
-    if len(w1) > 2:
-        wk = w1.iloc[-2]
+    wk = prev_week(w1, L)
+    if wk is not None:
         before = L["week"][L["week"].index < d0]                # already taken earlier this week -> not today's liquidity
         if not len(before) or before["high"].max() <= wk["high"]:
             raw.append((float(wk["high"]), "Previous week high", True, d0))
@@ -1744,6 +1788,8 @@ def swept_today(L, w1, frames):
         for x in pd_arrays(f, t) + liquidity_pools(f, t):
             if x["kind"] in ("Old High", "Old Low") or "Equal" in x["kind"]:
                 hi_ = x["side"] == "bear"
+                if not still_there(m15, h1, x["time"], t, x["lo"], hi_, d0):
+                    continue                                       # taken before today
                 nm = f"{t} equal {'highs' if hi_ else 'lows'}" if "Equal" in x["kind"] else f"{t} {x['kind'].lower()}"
                 raw.append((x["lo"], nm, hi_, d0))
     daily = {f"{a} {b}" for a in ("Previous day", "Asian", "London") for b in ("high", "low")}      # always count
@@ -2201,8 +2247,10 @@ def main():
                         "<div class='mu'>Sweep + 15m/5m shift + FVG or order block. Higher timeframes may not agree.</div>"
                         + (bs or "<div class='mu'>Full setup is active – see Valid entries.</div>") + "</div>", unsafe_allow_html=True)
             try:
-                lq_card = liquidity_card(liquidity_targets(L, arr, w1, m15, h1, bmap, now), swept_today(L, w1, frames), L,
-                                         htf_pools(frames, p))
+                lw = own_weeks(d1)
+                lf = {**frames, "1W": lw, "1M": own_weeks(d1, True)}
+                lq_card = liquidity_card(liquidity_targets(L, arr, lw, m15, h1, bmap, now), swept_today(L, lw, frames, m15, h1), L,
+                                         htf_pools(lf, p, m15, h1))
             except Exception as e:
                 lq_card = f"<div class='card'><div class='h'>🧲 Liquidity targets · today</div><div class='mu'>Not available right now ({str(e)[:60]})</div></div>"
             st.markdown(lq_card, unsafe_allow_html=True)
