@@ -2,6 +2,8 @@
 # (Swing model, Short term model, Daytrading model, Amplified daytrading & scalping).
 # All times are New York time. Gold pip = $0.10 (20 pips = $2.00, 40 pips = $4.00).
 import os
+import threading
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -1313,7 +1315,7 @@ def b_find(df, tf, bull, L, targets):
     if not bull:                                   # mirror prices so that one set of rules serves both sides
         o, h, l, c = -o, -l, -h, -c
     sg = 1 if bull else -1
-    n, idx = len(d), d.index
+    n, idx = len(d), list(d.index)
     m = n - 1                                      # bars 0..m-1 are completed
     age = B_MAX_AGE[tf]
     sh = [i for i in range(2, m - 2) if h[i] == h[i - 2:i + 3].max()]
@@ -1430,6 +1432,406 @@ def b_card(x):
             f"<div>TP1 only: <b>{x['tp']:,.2f}</b> <span class='mu'>· 1:{x['rr']:.1f} · {x['tp_name']}</span></div>"
             + "".join(f"<div class='dn'>⚠ {w}</div>" for w in x["warn"])
             + "<div class='mu' style='margin-top:4px'>RISKY · first target only. You take the decision.</div></div>")
+
+
+# ================================================================ WIN / LOSS COUNTER (replays the dashboard's own entries)
+REC_DAYS = 14                    # calendar days counted when the app starts (about 10 trading days)
+REC_WARM = 8                     # extra days needed before the first counted candle
+REC_GRADES = [("A", "Grade A · full checklist"), ("NY", "NY expansion · 20 pips"), ("B", "Grade B · risky")]
+
+
+@cache(6 * 3600)
+def gold_5m_long(src):
+    """Longer 5m history from the same source as the dashboard. None if that source cannot give it."""
+    try:
+        TF["5m_long"] = ("5", "MINUTE", "5m", REC_DAYS + REC_WARM)
+        if src.startswith("Dukascopy"):
+            return _dukascopy("5m_long")
+        if src.startswith("Gold futures"):
+            return _yahoo("5m_long")
+    except Exception as e:
+        LAST_ERR["5m_long"] = str(e)[:150]
+    return None
+
+
+def _store():
+    return {"lock": threading.Lock(), "by_src": {}}
+
+
+rec_store = _store if st is None else st.cache_resource(show_spinner=False)(_store)
+
+
+def rec_frame(df, m5v, T, p):
+    """The chart as it looked at time T: completed candles plus the candle that was still forming."""
+    k = df.index.searchsorted(T, side="right") - 1
+    if k < 0:
+        return df.iloc[:0]
+    s = df.index[k]
+    a = m5v.iloc[m5v.index.searchsorted(s):]
+    row = [a["open"].iloc[0], max(a["high"].max(), p), min(a["low"].min(), p), p] if len(a) else [p] * 4
+    return pd.concat([df.iloc[max(0, k - 520):k], pd.DataFrame([row], columns=["open", "high", "low", "close"], index=[s])])
+
+
+def rec_signals(S, T, m5, fr):
+    """Entries that the Valid and Grade B boxes would have shown at time T, using only candles known at T."""
+    v = m5.iloc[max(0, m5.index.searchsorted(T) - 2300):m5.index.searchsorted(T)]
+    p = float(v["close"].iloc[-1])
+    flat = pd.DataFrame([[p] * 4], columns=v.columns, index=[T])
+    m5v = pd.concat([v, flat])
+    m15 = rec_frame(fr["15m"], v, T, p)
+    m15 = m15[m15.index >= T - timedelta(days=8)]
+    h1 = rec_frame(fr["1h"], v, T, p)
+    L = day_levels(m15, h1.tail(400))
+    q = T.floor("15min")
+    if S["memo"].get("q") != q:
+        f = {"15m": m15, "1h": h1, **{t: rec_frame(fr[t], v, T, p) for t in ("4h", "1D", "1W")}}
+        S["memo"] = {"q": q, "f": f, "arr": {t: pd_arrays(x, t) + liquidity_pools(x, t) for t, x in f.items()},
+                     "bmap": {t: bias(f[t])[0] for t in ("1D", "4h")}, "dr": dealing_range(f["1D"]),
+                     "brk": [breaker_warning(f["1D"], "Daily"), breaker_warning(f["1W"], "Weekly")]}
+    M = S["memo"]
+    arr, bm = M["arr"], M["bmap"]
+    plans = entry_plan(L, m15, bm["1D"], bm["4h"], arr["1D"], arr["4h"], arr["15m"], arr["1h"], M["dr"], M["brk"],
+                       L["today"].weekday(), None, arr["1W"])
+    out = []
+    for pl in plans:
+        g = pl["sig"]
+        if pl["state"] == "VALID" and g and g["tps"]:
+            out.append(("A", pl["side"], f"{g['time']}", g["entry"], g["sl"], g["tps"][0][1]))
+    for x in ny_expansion(L, m5v.tail(300)):
+        if x["state"] == "VALID":
+            g = x["sig"]
+            out.append(("NY", x["side"], f"{g['time'].date()}", g["entry"], g["sl"], g["tp"]))
+    for x in b_setups(L, m15, m5v.tail(300), arr, plans, bm, M["brk"]):
+        if x["stage"] == 3 and x["state"] in ("WAIT", "ENTRY"):
+            out.append(("B", x["side"], f"{x['tf']} {x['time']}", x["entry"], x["sl"], x["tp"]))
+    return p, out
+
+
+def rec_step(S, T, bar, p, sigs):
+    """One 5m candle: first move the open trades, then read the new signals. Stop and target in one candle = loss."""
+    hi, lo = float(bar["high"]), float(bar["low"])
+    now = {(g, s): (k, e, sl, tp) for g, s, k, e, sl, tp in sigs}
+    for key in list(S["act"]):
+        t = S["act"][key]
+        s = 1 if t["side"] == "BUY" else -1
+        worst, top = (lo, hi) if s > 0 else (hi, lo)
+        fresh = False
+        if t["st"] == "WAIT":
+            if (worst - t["entry"]) * s <= 0:
+                t["st"], t["t_in"], fresh = "OPEN", T, True
+            elif (top - t["tp"]) * s >= 0:
+                S["used"].add(key + (t["key"],))         # went to the target without giving the entry
+                del S["act"][key]
+                continue
+            elif key not in now or now[key][0] != t["key"]:
+                del S["act"][key]                        # the setup left the dashboard before the entry
+                continue
+        if t["st"] == "OPEN":
+            res = "LOSS" if (worst - t["sl"]) * s <= 0 else "WIN" if (top - t["tp"]) * s >= 0 and not fresh else None
+            if res:
+                t.update(st=res, t_out=T, r=-1.0 if res == "LOSS" else abs(t["tp"] - t["entry"]) / abs(t["entry"] - t["sl"]))
+                S["done"].append(t)
+                del S["act"][key]
+    for (g, side), (k, e, sl, tp) in now.items():
+        key, s = (g, side), 1 if side == "BUY" else -1
+        if key in S["act"] or key + (k,) in S["used"]:
+            continue
+        risk = (e - sl) * s
+        if risk <= 0 or (tp - p) * s <= 0 or (p - sl) * s <= 0:
+            continue
+        t = {"grade": g, "side": side, "key": k, "sl": sl, "tp": tp, "entry": e, "st": "WAIT", "t_in": T}
+        if (p - e) * s <= 0.25 * risk:                   # price is at the entry: take the worse of the two prices
+            t.update(st="OPEN", entry=max(e, p) if s > 0 else min(e, p))
+        S["act"][key] = t
+        if t["st"] == "OPEN":
+            S["used"].add(key + (k,))
+    for key, t in S["act"].items():
+        if t["st"] == "OPEN":
+            S["used"].add(key + (t["key"],))
+
+
+def record_update(src, budget=6.0):
+    """Count new candles only, a few seconds per refresh, so the page never waits for it."""
+    box = rec_store()
+    if not box["lock"].acquire(blocking=False):
+        return box["by_src"].get(src)
+    try:
+        m5n, s5 = gold("5m")
+        fr, same = {}, s5 == src
+        for t in ("1h", "4h", "1D", "1W"):
+            fr[t], s_ = gold(t)
+            same = same and s_ == src
+        S = box["by_src"].get(src)
+        if not same:                                     # never mix prices of two feeds in one trade
+            return S
+        if S is None or m5n.index[0] > S["m5"].index[-1]:
+            long = gold_5m_long(src)
+            base = m5n if long is None else long
+            t0 = max(base.index[0] + timedelta(days=REC_WARM if long is not None else 1.6), base.index[-1] - timedelta(days=REC_DAYS))
+            if S is None:
+                S = {"m5": base, "next": t0, "since": t0, "act": {}, "used": set(), "done": [], "memo": {}, "pct": 0}
+                box["by_src"][src] = S
+            else:
+                S["m5"] = pd.concat([S["m5"], base])
+        m5 = pd.concat([S["m5"], m5n])
+        m5 = m5[~m5.index.duplicated(keep="last")].sort_index()
+        S["m5"] = m5 = m5[m5.index >= min(S["next"], m5.index[-1]) - timedelta(days=REC_WARM + 1)]
+        fr["15m"] = _resample(m5, "15min")
+        done = m5.index[:-1]                             # the last candle is still forming
+        todo = done[done >= S["next"]]
+        end, step = time.monotonic() + budget, timedelta(minutes=5)
+        for n_, t in enumerate(todo):
+            if time.monotonic() > end:
+                break
+            T = t + step
+            S["next"] = T
+            try:
+                p, sigs = rec_signals(S, T, m5, fr)
+            except Exception as e:
+                LAST_ERR["record"] = str(e)[:150]
+                p, sigs = float(m5["close"].loc[t]), []
+            rec_step(S, T, m5.loc[t], p, sigs)
+        left = int((done >= S["next"]).sum())
+        S["pct"] = 100 if not left else min(99, int(100 * (S["next"] - S["since"]) / (done[-1] - S["since"] + step)))
+        return S
+    finally:
+        box["lock"].release()
+
+
+def record_card(S):
+    head = "<div class='card'><div class='h'>🏆 Win / loss counter</div>"
+    if not S:
+        return head + "<div class='mu'>Waiting for price history…</div></div>"
+
+    def line(name, d, op, bold=False):
+        w = sum(x["st"] == "WIN" for x in d)
+        n = len(d)
+        r = sum(x["r"] for x in d)
+        b = "font-weight:800" if bold else ""
+        return (f"<tr style='{b}'><td>{name}</td><td class='up' style='text-align:right'>{w}</td><td class='dn' style='text-align:right'>{n - w}</td>"
+                f"<td style='text-align:right'>{f'{100 * w / n:.0f}%' if n else '—'}</td>"
+                f"<td style='text-align:right' class='{'up' if r > 0 else 'dn' if r < 0 else 'mu'}'>{f'{r:+.1f}R' if n else '—'}</td>"
+                f"<td style='text-align:right' class='mu'>{op}</td></tr>")
+    act = [t for t in list(S["act"].values()) if t["st"] == "OPEN"]
+    done = list(S["done"])
+    rows = "".join(line(nm, [x for x in done if x["grade"] == g], sum(x["grade"] == g for x in act)) for g, nm in REC_GRADES)
+    rows += line("Total", done, len(act), True)
+    last = "".join(f"<tr><td>{'✅' if x['st'] == 'WIN' else '❌'} <b class='{'up' if x['side'] == 'BUY' else 'dn'}'>{x['side']}</b> {x['grade']}</td>"
+                   f"<td class='mu'>{x['t_in'].strftime('%a %d %b %H:%M')}</td><td style='text-align:right'>{x['entry']:,.2f}</td>"
+                   f"<td style='text-align:right' class='{'up' if x['r'] > 0 else 'dn'}'>{x['r']:+.1f}R</td></tr>"
+                   for x in sorted(done, key=lambda x: x["t_out"])[-6:][::-1])
+    prog = f"<div class='gd'>Still counting… {S['pct']}%</div>" if S["pct"] < 100 else ""
+    return (head + prog + "<table class='t'><tr class='mu'><td></td><td style='text-align:right'>Win</td><td style='text-align:right'>Loss</td>"
+            "<td style='text-align:right'>Win %</td><td style='text-align:right'>Net</td><td style='text-align:right'>Open</td></tr>" + rows + "</table>"
+            + (f"<div class='h' style='margin-top:7px'>Last closed trades</div><table class='t'>{last}</table>" if last else "")
+            + f"<div class='mu' style='margin-top:4px'>Since {S['since'].strftime('%a %d %b')} · win = TP1 before the stop · 1R = the amount risked · "
+              "spread not included · rebuilt from past candles, not your own trades.</div></div>")
+
+
+# ================================================================ LIQUIDITY TARGETS (buy stops above / sell stops below)
+def reach_chance(h1, L, now, dists):
+    """How often price travelled at least this far (up, down) from the same time of day until 17:00 New York on past days."""
+    end = now.replace(hour=17, minute=0, second=0, microsecond=0)
+    end = end if now < end else end + timedelta(days=1)
+    hrs = max(1, int(np.ceil((end - now).total_seconds() / 3600)))
+    c, h, l, hr = h1["close"].values, h1["high"].values, h1["low"].values, h1.index.hour
+    dd = [tday(t) for t in h1.index]
+    near = {(now.hour - 1 + k) % 24 for k in (-1, 0, 1)}       # start from closed hours around the current time
+    ups, dns, days = [], [], set()
+    for i in range(len(h1) - 1):
+        if hr[i] not in near or dd[i] >= L["today"]:
+            continue
+        j = [k for k in range(i + 1, min(i + 1 + hrs, len(h1))) if h1.index[k] <= h1.index[i] + timedelta(hours=hrs)]
+        if not j:
+            continue
+        ups.append(h[j].max() - c[i])
+        dns.append(c[i] - l[j].min())
+        days.add(dd[i])
+    if len(days) < 10:
+        return [None] * len(dists), len(days)
+    return [100 * float(np.mean(np.array(ups if d > 0 else dns) >= abs(d))) for d in dists], len(days)
+
+
+def liquidity_targets(L, arr, w1, m15, h1, bm, now):
+    p, raw = L["price"], []
+    cur = L["cur"]
+    for nm, v, low, t in b_levels(L):
+        z = cur[cur.index >= t]
+        if len(z) and (z["low"].min() < v if low else z["high"].max() > v):
+            continue                                          # stops already taken
+        raw.append((v, nm[0].upper() + nm[1:], 0))
+    if len(w1) > 2:
+        for v, nm, hit in ((float(w1["high"].iloc[-2]), "Previous week high", w1["high"].iloc[-1] > w1["high"].iloc[-2]),
+                           (float(w1["low"].iloc[-2]), "Previous week low", w1["low"].iloc[-1] < w1["low"].iloc[-2])):
+            if not hit:
+                raw.append((v, nm, 0))
+    for t in ("1D", "4h", "1h", "15m"):
+        for x in arr[t]:
+            if "Equal" in x["kind"]:
+                raw.append((x["lo"], f"{t} equal {'highs' if x['side'] == 'bear' else 'lows'}", 1))
+            elif x["kind"] in ("Old High", "Old Low") and t != "15m":
+                raw.append((x["lo"], f"{t} {x['kind'].lower()}", 2))
+    res = {}
+    for up in (True, False):
+        out = []
+        for v, nm, rk in sorted([x for x in raw if (x[0] > p if up else x[0] < p)], key=lambda x: abs(x[0] - p)):
+            if out and abs(v - out[-1]["lvl"]) <= 10 * PIP:   # same pool: keep the outer price and both names
+                out[-1]["lvl"] = v
+                out[-1]["names"].append((rk, nm))
+            else:
+                out.append({"lvl": v, "names": [(rk, nm)], "up": up})
+        res[up] = out[:4]
+    every = res[True] + res[False]
+    pct, days = reach_chance(h1, L, now, [x["lvl"] - p for x in every])
+    for x, c in zip(every, pct):
+        x["pct"], x["pips"] = c, abs(x["lvl"] - p) / PIP
+        x["name"] = " + ".join(list(dict.fromkeys(n_ for _, n_ in sorted(x["names"], key=lambda q: q[0])))[:2])
+    d, f = np.sign(bm["1D"]), np.sign(bm["4h"])
+    way = int(d) if d == f or f == 0 else int(f) if d == 0 else 0
+    side = res[way > 0] if way else []
+    return {"up": res[True], "dn": res[False], "way": way, "days": days, "target": side[0] if side else None,
+            "bias": {k: "bullish" if bm[k] > 0 else "bearish" if bm[k] < 0 else "neutral" for k in ("1D", "4h")}}
+
+
+def htf_pools(frames, p):
+    """Bigger timeframe pools still untaken: buy stops above resistance / equal highs, sell stops below support / equal lows."""
+    res = {}
+    for up in (True, False):
+        out = []
+        for t in ("1M", "1W", "1D", "4h"):
+            df = frames[t].tail(150)
+            if len(df) < 10:
+                continue
+            sg = 1 if up else -1
+            v = (df["high"] if up else -df["low"]).values.astype(float)     # mirrored, so one rule serves both sides
+            sw, tol = swings(df, 2)[0 if up else 1], 0.15 * atr(df)
+            for i in sw:
+                if v[i] <= sg * p or v[i + 1:].max(initial=-np.inf) > v[i]:
+                    continue                                                # below price or stops already taken
+                hits = sum(v[i] - tol <= v[k] <= v[i] for k in sw)
+                if not any(abs(sg * v[i] - x["lvl"]) <= max(tol, 10 * PIP) for x in out):
+                    out.append({"tf": t, "lvl": sg * v[i], "hits": hits})
+        res[up] = sorted(out, key=lambda x: abs(x["lvl"] - p))[:4]
+    return res
+
+
+def htf_html(pools, p):
+    def row(x, up):
+        side, eq = ("resistance", "equal highs") if up else ("support", "equal lows")
+        nm = f"{x['tf']} {side} · <b class='gd'>{eq} ×{x['hits']}</b>" if x["hits"] > 1 else f"{x['tf']} {side} · old {'high' if up else 'low'}"
+        return (f"<tr><td class='{'dn' if up else 'up'}'>{'Above' if up else 'Below'} <b>{x['lvl']:,.2f}</b></td><td>{nm}</td>"
+                f"<td style='text-align:right' class='mu'>{abs(x['lvl'] - p) / PIP:,.0f}p</td></tr>")
+    a = "".join(row(x, True) for x in pools[True][::-1]) or "<tr><td colspan=3 class='mu'>No untaken buy stops above</td></tr>"
+    b = "".join(row(x, False) for x in pools[False]) or "<tr><td colspan=3 class='mu'>No untaken sell stops below</td></tr>"
+    return ("<div class='h' style='margin-top:7px'>Bigger timeframes · stops above resistance, below support</div><table class='t'>"
+            + a + "<tr><td class='gd' colspan=3><b>── price ──</b></td></tr>" + b + "</table>")
+
+
+def swept_today(L, w1, frames):
+    """Liquidity within one average day range of today's open that existed before it was traded to: taken or still there."""
+    cur, d0 = L["cur"], datetime(L["today"].year, L["today"].month, L["today"].day, tzinfo=NY) - timedelta(hours=6)
+    op, reach = float(cur["open"].iloc[0]), L.get("adr") or 0
+    raw = [(v, nm[0].upper() + nm[1:], not low, t) for nm, v, low, t in b_levels(L)]
+    if len(w1) > 2:
+        wk = w1.iloc[-2]
+        before = L["week"][L["week"].index < d0]                # already taken earlier this week -> not today's liquidity
+        if not len(before) or before["high"].max() <= wk["high"]:
+            raw.append((float(wk["high"]), "Previous week high", True, d0))
+        if not len(before) or before["low"].min() >= wk["low"]:
+            raw.append((float(wk["low"]), "Previous week low", False, d0))
+    for t, hrs in (("1D", 24), ("4h", 4), ("1h", 1)):
+        f = frames[t][frames[t].index <= d0 - timedelta(hours=hrs)]
+        for x in pd_arrays(f, t) + liquidity_pools(f, t):
+            if x["kind"] in ("Old High", "Old Low") or "Equal" in x["kind"]:
+                hi_ = x["side"] == "bear"
+                nm = f"{t} equal {'highs' if hi_ else 'lows'}" if "Equal" in x["kind"] else f"{t} {x['kind'].lower()}"
+                raw.append((x["lo"], nm, hi_, d0))
+    daily = {f"{a} {b}" for a in ("Previous day", "Asian", "London") for b in ("high", "low")}      # always count
+    res = {}
+    for up in (True, False):
+        out = []
+        for v, nm, _, t in sorted([x for x in raw if x[2] == up and (x[1] in daily or abs(x[0] - op) <= reach)], key=lambda x: x[0], reverse=not up):
+            z = cur[cur.index >= t]
+            hit = z[z["high"] > v] if up else z[z["low"] < v]
+            when = hit.index[0] if len(hit) else None
+            if out and abs(v - out[-1]["lvl"]) <= 10 * PIP and (when is None) == (out[-1]["when"] is None):
+                out[-1].update(lvl=v, when=when)
+                if len(out[-1]["names"]) < 2 and nm not in out[-1]["names"]:
+                    out[-1]["names"].append(nm)
+            else:
+                out.append({"lvl": v, "names": [nm], "when": when})
+        res[up] = out
+    return res
+
+
+def swept_html(q, sw, L):
+    """Which side was hunted today, what is left, and what stays for the next trading day."""
+    t = ""
+    for up, nm, cl in ((True, "BUY STOPS above", "dn"), (False, "SELL STOPS below", "up")):
+        a = sw[up]
+        got = [x for x in a if x["when"] is not None]
+        if not a:
+            t += f"<div class='mu'>{nm}: none within today's normal range.</div>"
+            continue
+        if len(got) == len(a):
+            other_ = (q["dn"] if up else q["up"])[:1]
+            t += (f"<div class='gd'><b>✅ ALL {nm} SWEPT TODAY ({len(got)}/{len(a)})</b> – nothing left on this side within today's normal range."
+                  + (f" Other side: {other_[0]['lvl']:,.2f}." if other_ else "") + "</div>")
+        else:
+            t += f"<div><b class='{cl}'>{nm}</b>: {len(got)} of {len(a)} swept today · {len(a) - len(got)} left</div>"
+        if got:
+            t += "<table class='t'>" + "".join(
+                f"<tr><td>✅ {x['lvl']:,.2f}</td><td>{' + '.join(x['names'])}</td><td style='text-align:right' class='mu'>{x['when'].strftime('%H:%M')}</td></tr>"
+                for x in got[-4:]) + "</table>"
+    ups = sorted([(x["lvl"], x["name"]) for x in q["up"]] + [(L["hod"], "today's high")])
+    dns = sorted([(x["lvl"], x["name"]) for x in q["dn"]] + [(L["lod"], "today's low")], reverse=True)
+    ups, dns = [x for x in ups if x[0] >= L["hod"]], [x for x in dns if x[0] <= L["lod"]]
+    ups, dns = [[x for i, x in enumerate(z) if not i or abs(x[0] - z[0][0]) > 10 * PIP] for z in (ups, dns)]
+    w = q["way"]
+    t += "<div class='h' style='margin-top:7px'>Next trading day · if not taken today</div>"
+    for lst, up in ((ups, True), (dns, False)):
+        mark = "🎯 with direction" if w and (w > 0) == up else "against direction" if w else "direction not clear"
+        t += (f"<div><b class='{'dn' if up else 'up'}'>{'Above' if up else 'Below'} {lst[0][0]:,.2f}</b> {lst[0][1]}"
+              + (f" → {lst[1][0]:,.2f}" if len(lst) > 1 else "") + f" <span class='{'gd' if mark[0] == '🎯' else 'mu'}'>· {mark}</span></div>")
+    return t
+
+
+def liquidity_card(q, sw=None, L=None, big=None):
+    a, b = (q["up"] or [None])[0], (q["dn"] or [None])[0]
+
+    def row(x):
+        c = "dn" if x["up"] else "up"
+        pc = x["pct"]
+        tag = "—" if pc is None else f"{pc:.0f}%"
+        word = "" if pc is None else "high" if pc >= 60 else "medium" if pc >= 35 else "low"
+        star = "🎯 " if x is q["target"] else ""
+        return (f"<tr><td class='{c}'>{star}{'Above' if x['up'] else 'Below'} <b>{x['lvl']:,.2f}</b></td><td>{x['name']}</td>"
+                f"<td style='text-align:right' class='mu'>{x['pips']:,.0f}p</td>"
+                f"<td style='text-align:right;white-space:nowrap'><b>{tag}</b> <span class='mu'>{word}</span></td></tr>")
+    if a and b:
+        near = (f"Closer liquidity: <b class='dn'>BUY STOPS above {a['lvl']:,.2f}</b>" if a["pips"] < b["pips"] else
+                f"Closer liquidity: <b class='up'>SELL STOPS below {b['lvl']:,.2f}</b>")
+        near += f" <span class='mu'>(up {a['pips']:,.0f}p · down {b['pips']:,.0f}p)</span>"
+    else:
+        near = "No untaken liquidity found " + ("above" if not a else "below")
+    t = q["target"]
+    if t:
+        tgt = (f"🎯 Today's draw by direction: <b>{'buy stops above' if t['up'] else 'sell stops below'} {t['lvl']:,.2f}</b>"
+               + (f" · {t['pct']:.0f}%" if t["pct"] is not None else ""))
+    elif q["way"]:
+        tgt = f"Direction is {'up' if q['way'] > 0 else 'down'}, but no untaken liquidity was found on that side."
+    else:
+        tgt = "Daily and 4H do not agree – no clear draw today, both sides can be taken."
+    return ("<div class='card'><div class='h'>🧲 Liquidity targets · today</div>"
+            f"<div>{near}</div><div class='gd' style='margin:3px 0'>{tgt}</div>"
+            f"<div class='mu'>Daily {q['bias']['1D']} · 4H {q['bias']['4h']}</div>"
+            "<table class='t'><tr class='mu'><td>Stops</td><td>What it is</td><td style='text-align:right'>Distance</td>"
+            "<td style='text-align:right'>Reach today</td></tr>" + "".join(row(x) for x in q["up"][::-1])
+            + f"<tr><td class='gd' colspan=4><b>── price ──</b></td></tr>" + "".join(row(x) for x in q["dn"]) + "</table>"
+            + (htf_html(big, L["price"]) if big else "")
+            + ("<div class='h' style='margin-top:7px'>Swept today</div>" + swept_html(q, sw, L) if sw else "")
+            + f"<div class='mu' style='margin-top:4px'>% = how often gold moved that far from this time of day until 17:00 New York, "
+            f"last {q['days']} trading days. Direction is not in the %. It is not a promise.</div></div>")
 
 
 # ================================================================ UI
@@ -1798,6 +2200,13 @@ def main():
             st.markdown("<div class='card'><div class='h'>⚠️ Grade B entries · risky</div>"
                         "<div class='mu'>Sweep + 15m/5m shift + FVG or order block. Higher timeframes may not agree.</div>"
                         + (bs or "<div class='mu'>Full setup is active – see Valid entries.</div>") + "</div>", unsafe_allow_html=True)
+            try:
+                lq_card = liquidity_card(liquidity_targets(L, arr, w1, m15, h1, bmap, now), swept_today(L, w1, frames), L,
+                                         htf_pools(frames, p))
+            except Exception as e:
+                lq_card = f"<div class='card'><div class='h'>🧲 Liquidity targets · today</div><div class='mu'>Not available right now ({str(e)[:60]})</div></div>"
+            st.markdown(lq_card, unsafe_allow_html=True)
+            rec_slot = st.empty()                        # filled last, so counting never delays the page
             bad = [pl for pl in plans if pl["state"] in ("INVALID", "INVALIDATED")] + [x for x in nye if x["state"] == "INVALID"]
             st.markdown("<div class='card'><div class='h'>⛔ Invalid entries</div>"
                         + ("".join(f"<div><b class='dn'>{pl['side']}</b> – {pl['msg']}</div>" for pl in bad)
@@ -1963,6 +2372,11 @@ def main():
             st.markdown(RULES)
         st.markdown(f"<div class='mu' style='text-align:center'>New York time · {now.strftime('%Y-%m-%d %H:%M:%S')} · "
                     f"gold pip = $0.10 · refresh {REFRESH_SEC}s · SAJID ICT MENTOR v2</div>", unsafe_allow_html=True)
+        try:
+            rec_card = record_card(record_update(src))
+        except Exception as e:
+            rec_card = f"<div class='card'><div class='h'>🏆 Win / loss counter</div><div class='mu'>Not available right now ({str(e)[:60]})</div></div>"
+        rec_slot.markdown(rec_card, unsafe_allow_html=True)
 
     live()
 
