@@ -1,5 +1,6 @@
 # GOLD LIQUIDITY MAP - one-file Streamlit dashboard for gold: draw on liquidity (DOL) and the ICT concept list.
 # Entry rules and live price feed are the same as SAJID ICT LIVE. All times are New York time. Gold pip = $0.10.
+import html
 import os
 import threading
 import time
@@ -1928,6 +1929,358 @@ def draw_chart(df, tf, L, A, dol, way, show_n, opts, sets, wicks=(), conf=None, 
     return fig
 
 
+# ================================================================ SIDE PANELS: main US news, weekly profile, weekly win / loss
+CAL_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+
+
+@cache(1800)
+def _calendar():
+    r = requests.get(CAL_URL, headers=UA, timeout=10)
+    r.raise_for_status()
+    df = pd.DataFrame(r.json())
+    df["date"] = pd.to_datetime(df["date"], utc=True).dt.tz_convert(NY)
+    return df[df["country"] == "USD"].sort_values("date")
+
+
+def _keep():
+    return {"cal": None, "bad": 0.0, "lock": threading.Lock(), "weeks": {}, "run": False, "pct": 0, "src": "", "err": "", "tried": 0.0}
+
+
+side_store = _keep if st is None else st.cache_resource(show_spinner=False)(_keep)
+if st is None:
+    _KEEP = _keep()
+    side_store = lambda: _KEEP                            # noqa: E731
+
+
+def calendar():
+    """Forex Factory calendar of the week (free). When the site does not answer, the last good copy stays."""
+    box = side_store()
+    if time.time() - box["bad"] > 300:                    # after a failure wait 5 minutes, the site blocks frequent calls
+        try:
+            box["cal"] = _calendar()
+        except Exception as e:
+            box["bad"], LAST_ERR["calendar"] = time.time(), str(e)[:150]
+    return box["cal"]
+
+
+def news_card(cal, now):
+    head = "<div class='card'><div class='h'>📰 Main US news · New York time</div>"
+    if cal is None:
+        return head + "<div class='mu'>Calendar not reachable right now. Check the news yourself before a trade.</div></div>"
+
+    def table(d):
+        t = ""
+        for _, r in d.iterrows():
+            vals = [f"{k} {html.escape(str(r[c]))}" for k, c in (("F", "forecast"), ("P", "previous")) if c in r and pd.notna(r[c]) and str(r[c]).strip()]
+            t += (f"<tr style='opacity:{.45 if r['date'] < now else 1}'><td style='white-space:nowrap'>{r['date'].strftime('%a %H:%M')}</td>"
+                  f"<td>{html.escape(str(r['title']))}</td><td class='mu' style='text-align:right'>{' · '.join(vals)}</td></tr>")
+        return f"<table class='t'>{t}</table>"
+    hi, md = cal[cal["impact"] == "High"], cal[cal["impact"] == "Medium"]
+    nxt = hi[hi["date"] >= now]
+    t = ""
+    near = hi[(hi["date"] >= now - timedelta(minutes=15)) & (hi["date"] <= now + timedelta(minutes=30))]
+    if len(near):
+        t += f"<div class='dn'><b>⚠ {html.escape(str(near.iloc[0]['title']))} at {near.iloc[0]['date'].strftime('%H:%M')} · high impact, be careful</b></div>"
+    elif len(nxt):
+        t += f"<div>Next: <b class='gd'>{html.escape(str(nxt.iloc[0]['title']))}</b> · {nxt.iloc[0]['date'].strftime('%a %H:%M')}</div>"
+    t += table(hi) if len(hi) else "<div class='mu'>No high impact US news in this week's calendar.</div>"
+    if len(md):
+        t += f"<details><summary class='mu'>Medium impact ({len(md)})</summary>{table(md)}</details>"
+    return head + t + "<div class='mu'>F = forecast · P = previous · Forex Factory</div></div>"
+
+
+def weekly_profile(L, m15, bm, now):
+    """Which weekly profile of the ICT notes fits this week so far. Direction: Weekly structure, Daily when Weekly is neutral."""
+    today = L["today"]
+    mon = today - timedelta(days=today.weekday())
+    dd = np.array([tday(t) for t in m15.index])
+    w = m15[(dd >= mon) & (dd <= today)]
+    g = w.groupby(dd[(dd >= mon) & (dd <= today)]).agg({"open": "first", "high": "max", "low": "min", "close": "last"})
+    rows = [(d.weekday(), r) for d, r in g.iterrows() if d.weekday() < 5]
+    if not rows:
+        return None
+    wd = rows[-1][0]
+    fri = mon + timedelta(days=4)
+    over = now >= datetime(fri.year, fri.month, fri.day, 17, tzinfo=NY)       # also when a holiday closed the market earlier
+    hi_d, lo_d = max(rows, key=lambda x: x[1]["high"])[0], min(rows, key=lambda x: x[1]["low"])[0]
+    way = int(np.sign(bm["1W"])) or int(np.sign(bm["1D"]))
+    out = {"rows": rows, "wd": wd, "over": over, "hi": hi_d, "lo": lo_d, "way": way, "mon": mon, "open": float(rows[0][1]["open"]),
+           "split": bm["1W"] * bm["1D"] < 0, "name": "", "state": "", "next": ""}
+    if not way:
+        out["name"], out["state"] = "No profile", "Weekly and Daily are both neutral"
+        return out
+    up = way > 0
+    ext, side, opp = ("low", "buy", "discount") if up else ("high", "sell", "premium")
+    key = lo_d if up else hi_d                            # the day that made the extreme the week should start from
+    early = [r for d, r in rows if d <= 2]
+    top, bot = max((r["high"] for r in early), default=0), min((r["low"] for r in early), default=0)
+    late = [r for d, r in rows if d >= 3]
+    flat = bool(L.get("adr")) and wd >= 3 and len(early) == 3 and top - bot < 1.5 * L["adr"]
+    ran = bool(late) and (min(r["low"] for r in late) < bot if up else max(r["high"] for r in late) > top)
+    away = bool(late) and (max(r["high"] for r in late) > top if up else min(r["low"] for r in late) < bot)
+    if flat and ran:
+        out["name"] = "Consolidation Thursday Reversal"
+        out["state"] = f"Mon-Wed range, then its {ext} was run on {DAYS[key]}"
+    elif flat and away:
+        out["name"] = "Consolidation Midweek " + ("Rally" if up else "Decline")
+        out["state"] = f"Mon-Wed range, then price left it {'above' if up else 'below'}"
+    elif flat:
+        out["name"] = "Consolidation Mon-Wed"
+        out["state"] = f"watch for a run of the {ext} {bot if up else top:,.2f} around 14:00 on news, then a reversal"
+    elif wd <= 1:
+        out["name"] = f"Tuesday or Wednesday {ext} of week"
+        out["state"] = "expected, not formed yet"
+    elif key == 1 or (key == 2 and (wd > 2 or over)):
+        out["name"] = f"{DAYS[key]} {ext} of week"
+        out["state"] = "held until the close" if over else "in play while that " + ext + " holds"
+    elif key == 2:
+        out["name"] = f"Wednesday {ext} of week"
+        out["state"] = "may be forming today"
+    else:
+        out["name"] = "No profile fits"
+        out["state"] = f"the {ext} of the week was made on {DAYS[key]}"
+    plan = {0: f"Do not chase. Price often hovers before it reaches a {opp} array.",
+            1: f"London or New York can drive into the {opp} array and make the {ext} of the week.",
+            2: f"If Tuesday did not make the {ext}, London or New York can make it today in the {opp} array.",
+            3: f"{'Rally' if up else 'Decline'} continues, or after a Mon-Wed range a run of the {ext} near 14:00 and a reversal.",
+            4: "Last part of the move, take profits. No new week-long ideas."}
+    out["next"] = ("Monday: " + plan[0]) if over else f"{DAYS[wd]}: {plan[wd]} Side of the week: {side}."
+    return out
+
+
+def profile_card(x):
+    head = "<div class='card'><div class='h'>📅 Weekly profile</div>"
+    if x is None:
+        return head + "<div class='mu'>Waiting for this week's candles.</div></div>"
+    cl, nm = ("up", "▲ Bullish") if x["way"] > 0 else ("dn", "▼ Bearish") if x["way"] < 0 else ("mu", "• Neutral")
+    t = "".join(f"<tr><td>{DAYS[d][:3]}</td><td class='{'up' if r['close'] >= r['open'] else 'dn'}'>{'▲' if r['close'] >= r['open'] else '▼'}</td>"
+                f"<td style='text-align:right'>{'<b class=gd>' if d == x['hi'] else ''}{r['high']:,.2f}{'</b>' if d == x['hi'] else ''}</td>"
+                f"<td style='text-align:right'>{'<b class=gd>' if d == x['lo'] else ''}{r['low']:,.2f}{'</b>' if d == x['lo'] else ''}</td></tr>" for d, r in x["rows"])
+    return (head + f"<div class='mu'>Week of {x['mon'].strftime('%d %b')}{' · finished' if x['over'] else ''} · <b class='{cl}'>{nm}</b></div>"
+            f"<div><b class='gd'>{x['name']}</b> · {x['state']}</div>"
+            + ("<div class='dn'>⚠ Weekly and Daily do not agree, weaker</div>" if x["split"] else "")
+            + f"<table class='t'><tr class='mu'><td></td><td></td><td style='text-align:right'>High</td><td style='text-align:right'>Low</td></tr>{t}</table>"
+            f"<div>Sunday open {x['open']:,.2f}</div>" + (f"<div class='mu'>{x['next']}</div>" if x["next"] else "") + "</div>")
+
+
+# ---- weekly win / loss: replays the Setups box candle by candle on finished weeks only, so the numbers move once a week
+BT_WEEKS = 4
+TF["5m_bt"] = ("5", "MINUTE", "5m", 50)
+TF["1h_bt"] = ("1", "HOUR", "1h", 95)
+TF["4h_bt"] = ("4", "HOUR", "1h", 180)
+
+
+def bt_weeks(now, n=BT_WEEKS):
+    """Start (Sunday 18:00) and end (Friday 17:00) of the last finished weeks, newest first."""
+    d = now.date() - timedelta(days=(now.weekday() + 1) % 7)
+    out = []
+    while len(out) < n:
+        a = datetime(d.year, d.month, d.day, 18, tzinfo=NY)
+        f = d + timedelta(days=5)
+        b = datetime(f.year, f.month, f.day, 17, tzinfo=NY)
+        if now >= b + timedelta(hours=1):                 # the last candles are published by then
+            out.append((a, b))
+        d -= timedelta(days=7)
+    return out
+
+
+def bt_history():
+    """All timeframes from one source, so prices of two feeds never meet in one trade."""
+    if dk is not None:
+        try:
+            m5 = _dukascopy("5m_bt")
+            if len(m5) > 5000:
+                return {"5m": m5, "15m": _resample(m5, "15min"), "1h": _dukascopy("1h_bt"), "4h": _dukascopy("4h_bt"),
+                        "1D": _dukascopy("1D"), "1W": _weeks(_dukascopy("1D_long"))}, "Dukascopy spot"
+        except Exception as e:
+            LAST_ERR["backtest"] = str(e)[:150]
+    m5, h1, d1 = _yahoo("5m_bt"), _yahoo("1h_bt"), _yahoo("1D_long")
+    return {"5m": m5, "15m": _resample(m5, "15min"), "1h": h1, "4h": _resample(_yahoo("4h_bt"), "4h"), "1D": d1, "1W": _weeks(d1)}, "Gold futures (not spot)"
+
+
+def bt_frame(df, m5v, T, p, tf, keep=660):
+    """The chart as it looked at time T: finished candles plus the one still forming, built from 5m candles before T."""
+    k = df.index.searchsorted(T, side="right") - 1
+    if k < 0:
+        return df.iloc[:0]
+    s = df.index[k]
+    if T >= s + TF_LEN[tf]:
+        k, s = k + 1, s + TF_LEN[tf]
+    a = m5v.iloc[m5v.index.searchsorted(s):]
+    s = a.index[0] if len(a) else T
+    row = [a["open"].iloc[0], max(a["high"].max(), p), min(a["low"].min(), p), p] if len(a) else [p] * 4
+    return pd.concat([df.iloc[max(0, k - keep):k], pd.DataFrame([row], columns=["open", "high", "low", "close"], index=[s])])
+
+
+def bt_signals(memo, T, fr):
+    """What the Setups box showed at time T, with nothing that came later: (timeframe, side, id, entry, stop, TP1)."""
+    m5 = fr["5m"]
+    e = m5.index.searchsorted(T)
+    v = m5.iloc[max(0, e - 2300):e]
+    p = float(v["close"].iloc[-1])
+    m5v = pd.concat([v, pd.DataFrame([[p] * 4], columns=v.columns, index=[T])])
+    m15 = bt_frame(fr["15m"], v, T, p, "15m", 800)
+    m15 = m15[m15.index >= T - timedelta(days=8)]
+    h1 = bt_frame(fr["1h"], v, T, p, "1h")
+    L = day_levels(m15, h1.iloc[-240:])
+    if memo.get("q") != T.floor("15min"):                 # the higher timeframes are read again every 15 minutes
+        f = {"15m": m15, "1h": h1, **{t: bt_frame(fr[t], v, T, p, t) for t in ("4h", "1D", "1W")}}
+        arr = {t: pd_arrays(f[t], t) + liquidity_pools(f[t], t) for t in ("1D", "4h", "1h", "15m")}
+        bm = {t: bias(f[t])[0] for t in ("1D", "4h", "1h")}
+        q = liquidity_targets(L, arr, f["1W"], m15, h1, bm, T.to_pydatetime())
+        a15 = {"ev": structure(m15.iloc[:-1].tail(300)) if not q["way"] and not bm["1h"] else []}
+        memo.update(q=T.floor("15min"), arr=arr, dol=find_dol(q, bm, a15))
+    arr, dol, out = memo["arr"], memo["dol"], []
+    for tf, d in (("15m", m15), ("5m", m5v.iloc[-300:])):
+        for bull in (True, False):                        # same targets as in make_setups
+            want = "bear" if bull else "bull"
+            tg = [(nm, x) for nm, x, b, _ in b_levels(L) if b != bull]
+            if L.get("adr"):
+                tg.append(("ADR", L["adr_hi"] if bull else L["adr_lo"]))
+            tg += [(x["kind"], x["lo"] if bull else x["hi"]) for t in ("15m", "1h", "4h", "1D") for x in arr[t] if x["side"] == want]
+            if dol and (dol["way"] > 0) == bull:
+                tg.append(("DOL", dol["lvl"]))
+            x = b_find(d, tf, bull, L, tg)
+            if x and x["stage"] == 3 and x["state"] in ("WAIT", "ENTRY"):
+                out.append((tf, x["side"], f"{x['time']}", x["entry"], x["sl"], x["tp"]))
+    return p, out
+
+
+def bt_step(S, T, bar, p, sigs):
+    """One finished 5m candle: move the open trades first, then read the new setups. Stop and target in one candle = loss."""
+    hi, lo = float(bar["high"]), float(bar["low"])
+    now = {(g, s): (k, e, sl, tp) for g, s, k, e, sl, tp in sigs}
+    for key in list(S["act"]):
+        t = S["act"][key]
+        s = 1 if t["side"] == "BUY" else -1
+        worst, top = (lo, hi) if s > 0 else (hi, lo)
+        fresh = False
+        if t["st"] == "WAIT":
+            if (worst - t["entry"]) * s <= 0:
+                t["st"], t["t_in"], fresh = "OPEN", T, True
+                S["used"].add(key + (t["key"],))
+            elif (top - t["tp"]) * s >= 0:                # went to the target without giving the entry
+                S["used"].add(key + (t["key"],))
+                del S["act"][key]
+                continue
+            elif key not in now or now[key][0] != t["key"]:
+                del S["act"][key]                         # the setup left the box before the entry
+                continue
+        if t["st"] == "OPEN":
+            res = "LOSS" if (worst - t["sl"]) * s <= 0 else "WIN" if (top - t["tp"]) * s >= 0 and not fresh else None
+            if res:
+                t.update(st=res, t_out=T, r=-1.0 if res == "LOSS" else abs(t["tp"] - t["entry"]) / abs(t["entry"] - t["sl"]))
+                S["done"].append(t)
+                del S["act"][key]
+    for (g, side), (k, e, sl, tp) in now.items():
+        key, s = (g, side), 1 if side == "BUY" else -1
+        if key in S["act"] or key + (k,) in S["used"]:
+            continue
+        risk = (e - sl) * s
+        if risk <= 0 or (tp - p) * s <= 0 or (p - sl) * s <= 0:
+            continue
+        t = {"tf": g, "side": side, "key": k, "sl": sl, "tp": tp, "entry": e, "st": "WAIT", "t_in": T}
+        if (p - e) * s <= 0.25 * risk:                    # price is at the entry: take the worse of the two prices
+            t.update(st="OPEN", entry=max(e, p) if s > 0 else min(e, p))
+            S["used"].add(key + (k,))
+        S["act"][key] = t
+
+
+def bt_week(a, b, fr, tick=None, rest=0.0):
+    """All trades of one week. What is still open at the Friday close is closed there and shown apart from wins and losses."""
+    m5 = fr["5m"]
+    bars = m5[(m5.index >= a) & (m5.index < b)]
+    S, memo, bad = {"act": {}, "used": set(), "done": []}, {}, 0
+    for n, t in enumerate(bars.index):
+        c0 = time.monotonic()
+        T = t + timedelta(minutes=5)
+        try:
+            p, sigs = bt_signals(memo, T, fr)
+        except Exception as e:
+            bad += 1
+            LAST_ERR["backtest"] = str(e)[:150]
+            p, sigs = float(bars["close"].iloc[n]), []
+        bt_step(S, T, bars.iloc[n], p, sigs)
+        if tick:
+            tick((n + 1) / len(bars))
+        if rest:
+            time.sleep(rest * (time.monotonic() - c0))    # leave the processor free for the live page
+    if len(bars) and bad > 0.05 * len(bars):
+        raise RuntimeError("too many candles could not be read")
+    for t in S["act"].values():
+        if t["st"] == "OPEN":
+            s = 1 if t["side"] == "BUY" else -1
+            S["done"].append({**t, "st": "FRI", "t_out": b, "r": (float(bars["close"].iloc[-1]) - t["entry"]) * s / abs(t["entry"] - t["sl"])})
+    return S["done"], len(bars)
+
+
+def bt_run(box, weeks):
+    try:
+        fr, src = bt_history()
+        if box["src"] != src:
+            box["weeks"], box["src"] = {}, src
+        todo = [w for w in weeks if w[0] not in box["weeks"]]
+        for i, (a, b) in enumerate(todo):
+            if fr["5m"].index[0] > a - timedelta(days=8):
+                box["weeks"][a] = None                    # not enough history before that week
+                continue
+            if fr["5m"].index[-1] < b - timedelta(hours=2) and datetime.now(NY) < b + timedelta(hours=12):
+                continue                                  # the end of the week is not published yet
+            tr, n = bt_week(a, b, fr, lambda x: box.update(pct=int(100 * (i + x) / len(todo))), rest=1.0)
+            box["weeks"][a] = tr if n > 200 else None
+        box["err"] = ""
+    except Exception as e:
+        box["err"] = str(e)[:80]
+    finally:
+        box["run"] = False
+
+
+def bt_start(now):
+    """Starts the replay in the background when a finished week is not counted yet. The page never waits for it."""
+    box, weeks = side_store(), bt_weeks(now)
+    with box["lock"]:
+        if not box["run"] and any(a not in box["weeks"] for a, _ in weeks) and time.time() - box["tried"] > 600:
+            box.update(run=True, pct=0, tried=time.time())
+            threading.Thread(target=bt_run, args=(box, weeks), daemon=True).start()
+    return box, weeks
+
+
+def bt_card(box, weeks):
+    r_ = "style='text-align:right'"
+
+    def line(nm, d, bold=False):
+        w, l_ = sum(x["st"] == "WIN" for x in d), sum(x["st"] == "LOSS" for x in d)
+        r = sum(x["r"] for x in d)
+        return (f"<tr{' style=font-weight:800' if bold else ''}><td>{nm}</td><td class='up' {r_}>{w}</td><td class='dn' {r_}>{l_}</td>"
+                f"<td class='mu' {r_}>{len(d) - w - l_}</td><td {r_}>{f'{100 * w / (w + l_):.0f}%' if w + l_ else '—'}</td>"
+                f"<td class='{'up' if r > 0 else 'dn' if r < 0 else 'mu'}' {r_}>{f'{r:+.1f}R' if d else '—'}</td></tr>")
+    t, every, seen = "", [], dict(box["weeks"])
+    for a, b in weeks:
+        nm = f"{(a + timedelta(days=1)).strftime('%d %b')} – {b.strftime('%d %b')}"
+        if seen.get(a) is not None:
+            t += line(nm, seen[a])
+            every += seen[a]
+        else:
+            t += f"<tr class='mu'><td>{nm}</td><td colspan='5' {r_}>{'no data' if a in seen else 'counting…' if box['run'] else 'waiting'}</td></tr>"
+    if every:
+        t += line("All weeks", every, True) + "".join(line(f"· {tf} setups", [x for x in every if x["tf"] == tf]) for tf in ("15m", "5m"))
+    return ("<div class='card'><div class='h'>🏆 Weekly win / loss · Setups box</div>"
+            + (f"<div class='gd'>Counting past weeks… {box['pct']}%</div>" if box["run"] else "")
+            + (f"<div class='mu'>Not available right now ({html.escape(box['err'])}), trying again</div>" if box["err"] and not box["run"] else "")
+            + f"<table class='t'><tr class='mu'><td></td><td {r_}>Win</td><td {r_}>Loss</td><td {r_}>Fri</td><td {r_}>Win %</td><td {r_}>Net</td></tr>{t}</table>"
+            f"<div class='mu'>Finished weeks only, a new one is added after Friday's close. Win = TP1 before the stop · Fri = closed at Friday's price · "
+            f"1R = the amount risked. Rebuilt from past candles, spread not included, not a promise.{' ' + box['src'] if box['src'] else ''}</div></div>")
+
+
+def side_panel(st_, name, make):
+    """One panel that fails never touches the rest of the page."""
+    try:
+        card = make()
+    except Exception as e:
+        card = f"<div class='card'><div class='h'>{name}</div><div class='mu'>Not available right now ({html.escape(str(e)[:60])})</div></div>"
+    st_.markdown(card, unsafe_allow_html=True)
+
+
 # ================================================================ PAGE
 def main():
     st.set_page_config(page_title="GOLD LIQUIDITY MAP", page_icon="🎯", layout="wide", initial_sidebar_state="collapsed")
@@ -2068,6 +2421,9 @@ def main():
                     w_card, w_err = "", str(e)[:60]
                 st.markdown(w_card or f"<div class='card'><div class='h'>📏 Wick levels</div><div class='mu'>Not available right now ({w_err})</div></div>",
                             unsafe_allow_html=True)
+            side_panel(st, "📰 Main US news", lambda: news_card(calendar(), now))
+            side_panel(st, "📅 Weekly profile", lambda: profile_card(weekly_profile(L, frames["15m"], bm, now)))
+            side_panel(st, "🏆 Weekly win / loss", lambda: bt_card(*bt_start(now)))
         sb = silver_bullet(frames["5m"], an["5m"]["sw"], now)
         cards = board(L, frames, an, q, dol, bm, smts, smt_note, sb, now)
         for row in (cards[:3], cards[3:]):
