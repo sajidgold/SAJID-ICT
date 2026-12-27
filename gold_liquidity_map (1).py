@@ -1489,7 +1489,9 @@ def conf_group(hits):
 
 def conf_find(frames, L):
     """The best BUY and SELL confirmation on closed 15m candles, and every level taken today."""
-    d = frames["15m"].iloc[:-1]
+    d = frames["15m"]
+    if datetime.now(NY) < d.index[-1] + timedelta(minutes=15):
+        d = d.iloc[:-1]                                       # the running candle does not count yet
     live = frames["15m"].iloc[-1]
     n, idx = len(d), d.index
     o, h, l, c = ohlc(d)
@@ -1580,6 +1582,37 @@ def conf_alert(q):
     y = x["pools"][0]
     return (f"{'🟢' if x['bull'] else '🔴'} {x['side']} confirmation: liquidity taken ({' + '.join(y['names'][:2])} {y['lvl']:,.2f}) and 15m MSS done at "
             f"{x['need']:,.2f}, candle {x['shift'].strftime('%a %H:%M')} ET. You can think about the entry.", f"{x['side']} {x['shift']}")
+
+
+# ================================================================ OPENING LEVELS: new week opening gap, opening prices
+def week_gaps(h1, keep=4):
+    """New week opening gap (NWOG): the last price before Friday 17:00 to the first price from Sunday 18:00 New York. Newest first."""
+    out, day = [], h1.index[-1].date()
+    sun = day - timedelta(days=(day.weekday() + 1) % 7)
+    for k in range(keep + 1):
+        s_ = sun - timedelta(days=7 * k)
+        t = datetime(s_.year, s_.month, s_.day, 18, tzinfo=NY)
+        fri = t - timedelta(days=2, hours=1)
+        a, b = h1[(h1.index < fri) & (h1.index >= fri - timedelta(days=3))], h1[(h1.index >= t) & (h1.index < t + timedelta(hours=30))]
+        if len(a) and len(b):
+            c, o = float(a["close"].iloc[-1]), float(b["open"].iloc[0])
+            lo, hi = min(c, o), max(c, o)
+            out.append({"time": b.index[0], "close": c, "open": o, "lo": lo, "hi": hi,
+                        "lv": [(f, lo + f * (hi - lo)) for f in (0, .25, .5, .75, 1)]})
+    return out[:keep]
+
+
+def open_prices(L, m15, gaps):
+    """Midnight and 08:30 New York open of today, and the open of this week."""
+    b, out = datetime(L["today"].year, L["today"].month, L["today"].day, tzinfo=NY), []
+    for nm, h_ in (("Midnight open", 0), ("08:30 open", 8.5)):
+        t = b + timedelta(hours=h_)
+        z = m15[(m15.index >= t) & (m15.index < t + timedelta(minutes=15))]
+        if len(z):
+            out.append((nm, float(z["open"].iloc[0]), z.index[0]))
+    if gaps and gaps[0]["time"] >= b - timedelta(days=8):
+        out.append(("Sunday open", gaps[0]["open"], gaps[0]["time"]))
+    return out
 
 
 # ================================================================ CONCEPT BOARD: every concept of the list and what it says now
@@ -1677,7 +1710,7 @@ def board(L, frames, an, q, dol, bm, smts, smt_note, sb, now):
 
 
 # ================================================================ CHART
-def draw_chart(df, tf, L, A, dol, way, show_n, opts, sets, wicks=(), conf=None):
+def draw_chart(df, tf, L, A, dol, way, show_n, opts, sets, wicks=(), conf=None, gaps=(), opens=(), rng4=None):
     fig = go.Figure(go.Candlestick(x=df.index, open=df["open"], high=df["high"], low=df["low"], close=df["close"],
                                    increasing_line_color="#22c55e", decreasing_line_color="#ef4444",
                                    increasing_fillcolor="#22c55e", decreasing_fillcolor="#ef4444", name="XAU/USD"))
@@ -1788,6 +1821,45 @@ def draw_chart(df, tf, L, A, dol, way, show_n, opts, sets, wicks=(), conf=None):
                 if i % each == 0:
                     text(x_end, v, f"{f:g}{' CE' if i == 4 else ''} · {v:,.2f}" + (f" · {x['tf']} {nm}" if i in (0, 4) else ""), c, "right", "middle",
                          bgcolor="rgba(5,7,11,0.75)")
+    edge = {True: 0, False: 0}
+
+    def off(up, s, col):                                       # the level is outside the page: only name it at the edge
+        edge[up] += 1
+        text(t_first, .95 - .035 * edge[up] if up else .01 + .035 * edge[up], f"{'▲' if up else '▼'} {s} · off the chart", col, yref="paper")
+
+    if opts.get("nwog") and gaps:
+        big = [x for x in gaps if x["hi"] - x["lo"] >= 5 * PIP]   # this week's gap, and the nearest one of the 3 weeks before
+        for x in [x for x in big if x is gaps[0]] + sorted([x for x in big if x is not gaps[0]], key=lambda x: wick_gap(x, p))[:1]:
+            nm = "NWOG" + ("" if x is gaps[0] else f" {x['time'].strftime('%d %b')}")
+            if x["lo"] > y1 and x["hi"] - y1 < .3 * rng:
+                y1 = x["hi"] + .04 * rng
+            elif x["hi"] < y0 and y0 - x["lo"] < .3 * rng:
+                y0 = x["lo"] - .04 * rng
+            if x["lo"] > y1 or x["hi"] < y0:
+                off(x["lo"] > y1, f"{nm} {x['lo']:,.2f} – {x['hi']:,.2f}", "#22d3ee")
+                continue
+            box(x, "rgba(34,211,238,0.10)")
+            px = 600 * (x["hi"] - x["lo"]) / 4 / (y1 - y0)
+            for f, v in x["lv"]:
+                if y0 <= v <= y1:
+                    line(clip(x["time"]), x_end, v, "#22d3ee", 1.6 if f == .5 else 1, "solid" if f in (0, .5, 1) else "dot")
+                    if f == .5 or px >= 11 or (px >= 5.5 and f in (0, 1)):
+                        text(clip(x["time"]), v, f"{nm} CE {v:,.2f}" if f == .5 else f"{f:g} · {v:,.2f}", "#22d3ee", ya="middle", bgcolor="rgba(5,7,11,0.75)")
+    if opts.get("opens"):
+        for nm, v, t in opens:
+            if y0 <= v <= y1:
+                line(clip(t), x_end, v, "#e5e7eb", 1.2, "dash")
+                text(x_end, v, f"{nm} {v:,.2f}", "#e5e7eb", "right")
+            else:
+                off(v > y1, f"{nm} {v:,.2f}", "#cbd5e1")
+    if opts.get("eq50") and rng4:
+        for nm, v, c in (("4H range high", rng4["hi"], "#ef4444"), ("50% · premium above, discount below", rng4["eq"], "#fb923c"),
+                         ("4H range low", rng4["lo"], "#22c55e")):
+            if y0 <= v <= y1:
+                line(t_first, x_end, v, c, 2 if v == rng4["eq"] else 1, "dashdot")
+                text(t_first + (x_end - t_first) * .3, v, f"{nm} {v:,.2f}", c, size=10)
+            else:
+                off(v > y1, f"{nm} {v:,.2f}", c)
     if opts.get("conf") and conf and tf in ("1m", "5m", "15m", "30m", "1h"):
         for x in [x for x in conf["res"] if x["stage"] and not x.get("old")][:1]:       # the newest one only
             c, y = "#22c55e" if x["bull"] else "#ef4444", x["pools"][0]
@@ -1852,8 +1924,10 @@ def main():
     show_n = c2.slider("Candles", 60, 280, 140, 20, label_visibility="collapsed")
     names = [("dol", "🎯 DOL", True), ("liq", "Liquidity", True), ("ms", "BOS / MSS", True), ("fvg", "FVG + CE", True),
              ("blk", "Blocks", False), ("ote", "OTE", False), ("time", "Sessions + Macros", True), ("set", "Setup", True),
-             ("wick", "Wick levels", False), ("conf", "15m Confirm", False)]
-    opts = {k: c.checkbox(nm, on, key="o_" + k) for c, (k, nm, on) in zip(st.columns(len(names)), names)}
+             ("wick", "Wick levels", False), ("conf", "15m Confirm", False),
+             ("nwog", "Week opening gap", False), ("opens", "Opening prices", False), ("eq50", "Premium / 50%", False)]
+    opts = {k: c.checkbox(nm, on, key="o_" + k) for row in (names[:8], names[8:])
+            for c, (k, nm, on) in zip(st.columns(8), row)}
 
     @st.fragment(run_every=REFRESH_SEC)
     def live():
@@ -1892,6 +1966,13 @@ def main():
             conf = conf_find(frames, L)
         except Exception as e:
             c_err = str(e)[:60]
+        gaps, opens, rng4 = [], [], None
+        try:
+            gaps = week_gaps(frames["1h"])
+            opens = open_prices(L, frames["15m"], gaps)
+            rng4 = dealing_range(frames["4h"])
+        except Exception as e:
+            LAST_ERR["opens"] = str(e)[:150]
         way = heading(frames["5m"])
         pills = "".join(f"<span class='pill {'up' if v > 0 else 'dn' if v < 0 else ''}'>{t} {'▲ Bull' if v > 0 else '▼ Bear' if v < 0 else '• Neutral'}</span>"
                         for t, v in bm.items())
@@ -1920,6 +2001,8 @@ def main():
 
         banner()
         al = conf_alert(conf) if conf else None
+        if al and not market_open(datetime.now(UTC)):
+            al = (al[0].replace("You can think about the entry.", "Market is closed now, this is an old signal."), al[1])
         if al:
             st.markdown(f"<div class='card' style='border:2px solid #d4af37;font-size:15px;font-weight:700'>{al[0]}</div>", unsafe_allow_html=True)
             if st.session_state.get("conf_seen") != al[1]:    # pops up once for each new shift
@@ -1934,7 +2017,7 @@ def main():
                     on, txt = feed().status()
                     st.markdown(f"<div class='mu'><b class='{'up' if on else 'gd'}'>● {txt}</b> · {tf} · {c_src} · last candle "
                                 f"{df.index[-1].strftime('%a %H:%M')} ET</div>", unsafe_allow_html=True)
-                    st.plotly_chart(draw_chart(df, tf, L, an[tf], dol, heading(gold("5m")[0]), show_n, opts, sets, wicks, conf), use_container_width=True,
+                    st.plotly_chart(draw_chart(df, tf, L, an[tf], dol, heading(gold("5m")[0]), show_n, opts, sets, wicks, conf, gaps, opens, rng4), use_container_width=True,
                                     config={"scrollZoom": True, "displaylogo": False}, key="chart")
                 except Exception as e:
                     st.markdown(f"<div class='card'>Chart not available right now ({str(e)[:80]})</div>", unsafe_allow_html=True)
