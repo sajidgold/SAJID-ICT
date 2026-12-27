@@ -49,6 +49,7 @@ TF = {
     "30m": ("30", "MINUTE", "30m", 14), "1h": ("1", "HOUR", "1h", 40), "4h": ("4", "HOUR", "1h", 120),
     "1D": ("1", "DAY", "1d", 500), "1W": ("1", "WEEK", "1wk", 2000),
 }
+TF["1D_long"] = ("1", "DAY", "1d", 1200)                  # about 170 weeks, for the weekly candles
 LAST_ERR = {}
 YF_LOCK = threading.Lock()
 
@@ -119,12 +120,32 @@ def _yahoo(tf, sym="GC=F"):
     return _resample(df, "4h") if tf == "4h" else df
 
 
+def _weeks(d1):
+    """Weekly candles built from the daily ones: every week opens Sunday 18:00 New York and closes Friday 17:00."""
+    day = (d1.index + timedelta(hours=6)).tz_localize(None).normalize()      # 18:00 New York starts the next day
+    d1, day = d1[day.weekday != 5], day[day.weekday != 5]                    # no gold trading on Saturday
+    day = day.where(day.weekday < 5, day + timedelta(days=1))                # Sunday belongs to the new week
+    g = d1.groupby(np.asarray(day - pd.to_timedelta(day.weekday, unit="D")))
+    w = g.agg({"open": "first", "high": "max", "low": "min", "close": "last"})
+    w.index = (pd.DatetimeIndex(w.index) - timedelta(hours=6)).tz_localize(NY)
+    return w
+
+
 def _gold_history(tf):
     """Freshest gold price available: Dukascopy spot -> Kraken PAXG -> Yahoo futures (delayed)."""
+    if tf == "1W":                                        # same source as the other timeframes, never a different one
+        try:
+            d = _dukascopy("1D_long")
+            if len(d) > 200 and (datetime.now(UTC) - d.index[-1]).total_seconds() < 5 * 86400:
+                return _weeks(d), "Dukascopy spot"
+        except Exception as e:
+            LAST_ERR["dukascopy 1W"] = str(e)[:150]
+        d, src = _gold_history("1D")
+        return _weeks(d), src
     if dk is not None:
         try:
             df = _dukascopy(tf)
-            if len(df) > 20 and (datetime.now(UTC) - df.index[-1]).total_seconds() < 4 * 86400:
+            if len(df) > 20 and (datetime.now(UTC) - df.index[-1]).total_seconds() < 5 * 86400:
                 return df, "Dukascopy spot"
         except Exception as e:
             LAST_ERR["dukascopy"] = str(e)[:150]
@@ -1550,7 +1571,7 @@ def conf_card(q, bm):
     for x in q["res"]:
         cl, lo = ("up", "low") if x["bull"] else ("dn", "high")
         head = "older, the other side shifted after it" if x.get("old") else \
-            {2: "✅ CONFIRMED · you can think about the entry", 1: "⏳ WAIT for the 15m MSS", 0: "⏳ WAIT · price is still beyond the level"}[x["stage"]]
+            {2: "✅ CONFIRMED · " + ("you can think about the entry" if market_open(datetime.now(UTC)) else "market is closed, old signal"), 1: "⏳ WAIT for the 15m MSS", 0: "⏳ WAIT · price is still beyond the level"}[x["stage"]]
         t += f"<div style='margin-top:7px{';opacity:.55' if x.get('old') else ''}'><b class='{cl}' style='font-size:14px'>{x['side']}</b> <b class='gd'>{head}</b>"
         for y in x["pools"][:3]:
             t += f"<div>✅ Took the <b>{' + '.join(y['names'][:3])}</b> {y['lvl']:,.2f} <span class='mu'>· {tm(y['time'])}</span></div>"
@@ -1829,7 +1850,9 @@ def draw_chart(df, tf, L, A, dol, way, show_n, opts, sets, wicks=(), conf=None, 
 
     if opts.get("nwog") and gaps:
         big = [x for x in gaps if x["hi"] - x["lo"] >= 5 * PIP]   # this week's gap, and the nearest one of the 3 weeks before
-        for x in [x for x in big if x is gaps[0]] + sorted([x for x in big if x is not gaps[0]], key=lambda x: wick_gap(x, p))[:1]:
+        now_ = [x for x in big if x is gaps[0]]
+        old_ = [x for x in big if x is not gaps[0] and not any(x["lo"] <= y["hi"] and x["hi"] >= y["lo"] for y in now_)]     # never two on top of each other
+        for x in now_ + sorted(old_, key=lambda x: wick_gap(x, p))[:1]:
             nm = "NWOG" + ("" if x is gaps[0] else f" {x['time'].strftime('%d %b')}")
             if x["lo"] > y1 and x["hi"] - y1 < .3 * rng:
                 y1 = x["hi"] + .04 * rng
@@ -2016,7 +2039,9 @@ def main():
                     df, c_src = gold(tf)
                     on, txt = feed().status()
                     st.markdown(f"<div class='mu'><b class='{'up' if on else 'gd'}'>● {txt}</b> · {tf} · {c_src} · last candle "
-                                f"{df.index[-1].strftime('%a %H:%M')} ET</div>", unsafe_allow_html=True)
+                                f"{df.index[-1].strftime('%a %H:%M')} ET"
+                                + ("" if c_src.startswith("Dukascopy") else " · <b class='dn'>⚠ NOT spot XAU/USD right now, do not trade from these candles</b>")
+                                + "</div>", unsafe_allow_html=True)
                     st.plotly_chart(draw_chart(df, tf, L, an[tf], dol, heading(gold("5m")[0]), show_n, opts, sets, wicks, conf, gaps, opens, rng4), use_container_width=True,
                                     config={"scrollZoom": True, "displaylogo": False}, key="chart")
                 except Exception as e:
