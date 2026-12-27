@@ -1360,6 +1360,228 @@ def setup_card(x):
             + "<div class='mu'>You take the decision.</div></div>")
 
 
+# ================================================================ WICK GRADIENT LEVELS (confirmation only, never a signal by itself)
+WICK_FIB = (0, .125, .25, .375, .5, .625, .75, .875, 1)       # 0 = tip of the wick, 1 = candle body, 0.5 = CE
+WICK_TF = {"1W": 104, "1D": 120, "4h": 120}                   # how many closed candles back
+
+
+def important_wicks(df, tf, now=None):
+    """Wicks that ran an old swing high / low and closed back: at least half of the candle, not small against the ATR,
+    and no candle has closed beyond the tip since."""
+    now = now or datetime.now(NY)
+    d = df[df.index + timedelta(seconds=TF_SEC[tf]) <= now].tail(WICK_TF[tf] + 60)
+    if len(d) < 20:
+        return []
+    o, h, l, c = ohlc(d)
+    pc = np.r_[c[0], c[:-1]]
+    a = pd.Series(np.maximum(h, pc) - np.minimum(l, pc)).rolling(14, min_periods=5).mean().values
+    sh, sl = swings(d, 2)
+    out = []
+    for i in range(max(6, len(d) - WICK_TF[tf]), len(d)):
+        for bull in (False, True):
+            tip, body = (l[i], min(o[i], c[i])) if bull else (h[i], max(o[i], c[i]))
+            size = abs(tip - body)
+            if size < .5 * (h[i] - l[i]) or not size >= .4 * a[i]:
+                continue
+            ran = [l[j] for j in sl if j + 2 < i and tip < l[j] <= body and l[j + 1:i].min() >= l[j]] if bull else \
+                  [h[j] for j in sh if j + 2 < i and body <= h[j] < tip and h[j + 1:i].max() <= h[j]]
+            after = c[i + 1:]
+            if not ran or ((after < tip).any() if bull else (after > tip).any()):
+                continue
+            out.append({"tf": tf, "bull": bull, "time": d.index[i], "tip": float(tip), "body": float(body), "lo": float(min(tip, body)),
+                        "hi": float(max(tip, body)), "ran": float(min(ran) if bull else max(ran)),
+                        "lv": [(f, float(tip + f * (body - tip))) for f in WICK_FIB]})
+    return out
+
+
+def wick_gap(x, p):
+    return max(x["lo"] - p, p - x["hi"], 0)
+
+
+def wick_list(frames, p):
+    """The nearest important wick of each timeframe on each side, the biggest timeframe first."""
+    out = []
+    for tf in WICK_TF:
+        ws = [x for x in important_wicks(frames[tf], tf) if (p >= x["tip"] if x["bull"] else p <= x["tip"])]
+        for bull in (False, True):
+            out += sorted([x for x in ws if x["bull"] == bull], key=lambda x: wick_gap(x, p))[:1]
+    return out
+
+
+def wick_reaction(x, m15):
+    """Deepest level reached by the last 4 closed 15m candles, if the last one closed back on the body side of it."""
+    d = m15.iloc[-5:-1]
+    far, last = (float(d["low"].min()), float(d["close"].iloc[-1])) if x["bull"] else (float(d["high"].max()), float(d["close"].iloc[-1]))
+    for f, v in x["lv"]:                                       # from the tip to the body
+        if (far <= v < last) if x["bull"] else (far >= v > last):
+            return f, v
+    return None
+
+
+def wick_card(wicks, sets, m15, p):
+    t = ""
+    for x in wicks:
+        cl, side = ("up", "BUY") if x["bull"] else ("dn", "SELL")
+        gap, lv = wick_gap(x, p), dict(x["lv"])
+        near = min(x["lv"], key=lambda q: abs(q[1] - p))
+        t += (f"<div style='margin-top:6px'><b class='{cl}'>{x['tf']} {'discount' if x['bull'] else 'premium'} wick</b> "
+              f"{x['lo']:,.2f} – {x['hi']:,.2f} <span class='mu'>· {x['time'].strftime('%d %b')} · ran {x['ran']:,.2f}</span>"
+              f"<div>CE 0.5: <b>{lv[.5]:,.2f}</b> · 0.25: {lv[.25]:,.2f} · 0.75: {lv[.75]:,.2f}</div>")
+        t += f"<div class='mu'>{gap / PIP:,.0f} pips away</div>" if gap else f"<div class='gd'>Price is inside · nearest {near[0]:g} at {near[1]:,.2f}</div>"
+        r = wick_reaction(x, m15)
+        if r:
+            t += f"<div class='{cl}'>Reaction: 15m closed back {'above' if x['bull'] else 'below'} {r[0]:g} ({r[1]:,.2f})</div>"
+        for y in sets:
+            if y["stage"] == 3 and y["state"] in ("ENTRY", "WAIT") and y["side"] == side and x["lo"] <= y["entry"] <= x["hi"]:
+                t += f"<div class='{cl}'>✅ Confirms the {y['tf']} {side} setup · entry {y['entry']:,.2f} is in this wick</div>"
+        t += "</div>"
+    return ("<div class='card'><div class='h'>📏 Wick levels · confirmation only</div>"
+            + (t or "<div class='mu'>No important 4H, Daily or Weekly wick is open now.</div>") + "</div>")
+
+
+# ================================================================ 15m CONFIRMATION: any liquidity taken -> 15m MSS
+C_BARS = 32                                                   # 8 hours: how old a sweep that waits, or a shift, may be
+
+
+def conf_levels(frames, L):
+    """Every high / low that holds liquidity: (rank, name, level, is it a low, time from which it is complete)."""
+    m15, out = frames["15m"], []
+    d0 = datetime(L["today"].year, L["today"].month, L["today"].day, tzinfo=NY)
+    pw = prev_week(frames["1W"], L)
+    mon = d0 - timedelta(days=L["today"].weekday()) - timedelta(hours=6)
+    for nm, v, low, t in ([("Previous week high", pw["high"], False, mon), ("Previous week low", pw["low"], True, mon)] if pw is not None else []) + \
+            [("Previous day high", L["pdh"], False, d0 - timedelta(hours=6)), ("Previous day low", L["pdl"], True, d0 - timedelta(hours=6)),
+             ("Week high before today", L["iw_hi"], False, d0 - timedelta(hours=6)), ("Week low before today", L["iw_lo"], True, d0 - timedelta(hours=6))]:
+        if v is not None:
+            out.append((0, nm, float(v), low, t))
+    for day, pre in ((L["today"], ""), (L["prev"], "Previous ")):
+        if day.weekday() > 4:
+            continue
+        b = datetime(day.year, day.month, day.day, tzinfo=NY)
+        for nm, s_, e_ in (("Asia", -4, 0), ("London", 2, 5), ("New York", 7, 10), ("London Close", 10, 12)):
+            t0, t1 = b + timedelta(hours=s_), b + timedelta(hours=e_)
+            z = m15[(m15.index >= t0) & (m15.index < t1)]
+            if len(z) and m15.index[-1] >= t1:
+                out += [(1, f"{pre}{nm} high", float(z["high"].max()), False, t1), (1, f"{pre}{nm} low", float(z["low"].min()), True, t1)]
+    for r, tf in ((2, "4h"), (3, "3h"), (4, "1h"), (5, "15m")):
+        d = (_resample(frames["1h"], "3h") if tf == "3h" else frames[tf]).iloc[:-1].tail(120)
+        step = timedelta(hours=int(tf[0])) if tf != "15m" else timedelta(minutes=15)
+        for ix, k_, low in zip(swings(d, 2), ("high", "low"), (False, True)):
+            for i in ix:
+                v = float(d[k_].iloc[i])
+                old = d[k_].iloc[i + 1:][d.index[i + 1:] < m15.index[0]]          # taken before the 15m history starts
+                if not ((old < v).any() if low else (old > v).any()):
+                    out.append((r, f"{tf.upper() if tf != '15m' else 'Internal 15m'} swing {k_}", v, low, d.index[i + 2] + step))
+    return out
+
+
+def conf_group(hits):
+    """Levels at the same price are one pool with several names, the most important name first."""
+    out = []
+    for x in sorted(hits, key=lambda x: (x["rank"], -x["k"])):
+        g = next((y for y in out if y["low"] == x["low"] and abs(y["lvl"] - x["lvl"]) <= 2 * PIP), None)
+        if g is None:
+            out.append({**x, "names": [x["name"]]})
+        elif x["name"] not in g["names"]:
+            g["names"].append(x["name"])
+    return out
+
+
+def conf_find(frames, L):
+    """The best BUY and SELL confirmation on closed 15m candles, and every level taken today."""
+    d = frames["15m"].iloc[:-1]
+    live = frames["15m"].iloc[-1]
+    n, idx = len(d), d.index
+    o, h, l, c = ohlc(d)
+    sh, sl = swings(d, 2)
+    hits = []
+    for r, nm, v, low, t in conf_levels(frames, L):
+        k0 = int(idx.searchsorted(pd.Timestamp(t)))
+        if t < idx[0]:
+            k0 = 0
+        w = np.where(l[k0:] < v if low else h[k0:] > v)[0]
+        if len(w):
+            k = k0 + int(w[0])
+            cl = c[k:k + 9]
+            hits.append({"rank": r, "name": nm, "lvl": v, "low": low, "k": k, "time": idx[k],
+                         "back": bool((cl > v).any() if low else (cl < v).any())})
+    today = [x for x in hits if tday(x["time"]) == L["today"]]
+    res = []
+    for bull in (True, False):
+        H, Lw, C, O = (h, l, c, o) if bull else (-l, -h, -c, -o)
+        sg, top = (1, sh) if bull else (-1, sl)
+        liv = float(live["low"]) if bull else -float(live["high"])
+        mine, best = [x for x in hits if x["low"] == bull], None
+        for i in range(n - 1, max(n - 1 - 2 * C_BARS, 12), -1):
+            if Lw[i] > min(Lw[i:].min(), liv):                # the raid was run again: this extreme is finished
+                continue
+            leg = [x for x in mine if i - 8 <= x["k"] <= i and Lw[i] == Lw[x["k"]:i + 1].min()]
+            if not leg:
+                continue
+            ok = [x for x in leg if (C[x["k"]:] > sg * x["lvl"]).any()]
+            x = {"side": "BUY" if bull else "SELL", "bull": bull, "stage": 0, "pools": conf_group(ok or leg), "ext": sg * Lw[i], "time": idx[i], "i": i}
+            ref = next((k for k in reversed(top) if k < i), None)
+            x["stage"] = 1 if ok else 0
+            if ref is not None:
+                x["need"], x["from"] = sg * H[ref], idx[ref]
+                b = next((k for k in range(i + 1, n) if C[k] > H[ref]), None)
+                if b is not None:                             # only two conditions: any liquidity taken + 15m MSS
+                    x.update(stage=2, b=b, shift=idx[b])
+                    g = [(H[q - 2], Lw[q]) for q in range(min(b + 2, n) - 1, i + 1, -1)
+                         if Lw[q] - H[q - 2] >= 3 * PIP and C[q:].min() > H[q - 2]]
+                    x["fvg"] = tuple(sorted((sg * g[0][0], sg * g[0][1]))) if g else None
+            if n - 1 - x.get("b", i) > C_BARS:
+                continue
+            if best is None or (x["stage"], -x["pools"][0]["rank"]) > (best["stage"], -best["pools"][0]["rank"]):
+                best = x
+        if best:
+            res.append(best)
+    res.sort(key=lambda x: (-x["stage"], -x.get("b", x["i"])))
+    if len(res) == 2 and res[0]["stage"] == res[1]["stage"] == 2:
+        res[1]["old"] = True                                  # a newer shift the other way came after it
+    return {"res": res, "today": sorted(conf_group(today), key=lambda x: (x["rank"], -x["k"]))}
+
+
+def conf_card(q, bm):
+    tm = lambda t: t.strftime("%a %H:%M")
+    t = ""
+    for x in q["res"]:
+        cl, lo = ("up", "low") if x["bull"] else ("dn", "high")
+        head = "older, the other side shifted after it" if x.get("old") else \
+            {2: "✅ CONFIRMED · you can think about the entry", 1: "⏳ WAIT for the 15m MSS", 0: "⏳ WAIT · price is still beyond the level"}[x["stage"]]
+        t += f"<div style='margin-top:7px{';opacity:.55' if x.get('old') else ''}'><b class='{cl}' style='font-size:14px'>{x['side']}</b> <b class='gd'>{head}</b>"
+        for y in x["pools"][:3]:
+            t += f"<div>✅ Took the <b>{' + '.join(y['names'][:3])}</b> {y['lvl']:,.2f} <span class='mu'>· {tm(y['time'])}</span></div>"
+        if x["stage"] == 2:
+            t += f"<div>✅ 15m MSS {x['need']:,.2f} <span class='mu'>· candle {tm(x['shift'])}</span></div>"
+            t += (f"<div>Entry area: 15m FVG <b>{x['fvg'][0]:,.2f} – {x['fvg'][1]:,.2f}</b></div>" if x["fvg"] else
+                  "<div class='mu'>No open 15m FVG from this move, so no clean entry area</div>")
+            s_ = 1 if x["bull"] else -1
+            ht = [k for k in ("1D", "4h") if bm[k] * s_ < 0]
+            t += f"<div class='dn'>⚠ {' and '.join(ht)} direction is against it</div>" if ht else ""
+        elif x.get("need"):
+            t += f"<div>▫️ 15m MSS needs a close {'above' if x['bull'] else 'below'} <b>{x['need']:,.2f}</b></div>"
+        t += f"<div class='mu'>Finished if price goes {'below' if x['bull'] else 'above'} the sweep {lo} {x['ext']:,.2f}</div></div>"
+    main = [x for x in q["today"] if x["rank"] < 5][:8]
+    tk = "".join(f"<tr><td class='{'up' if x['low'] else 'dn'}'>{' + '.join(x['names'][:2])}</td><td style='text-align:right'>{x['lvl']:,.2f}</td>"
+                 f"<td class='mu'>{x['time'].strftime('%H:%M')} · {'closed back' if x['back'] else 'no close back'}</td></tr>" for x in main)
+    return ("<div class='card' style='border-color:#d4af37'><div class='h'>🔔 15m confirmation · sweep → MSS</div>"
+            + (t or "<div class='mu'>No fresh sweep. Wait until a high or low is taken.</div>")
+            + "<div class='h' style='margin-top:9px'>Highs and lows taken today</div>"
+            + (f"<table class='t'>{tk}</table>" if tk else "<div class='mu'>None yet, only small 15m swings at most.</div>")
+            + "<div class='mu'>Closed 15m candles, New York time. You take the decision.</div></div>")
+
+
+def conf_alert(q):
+    """One line for the top of the page, right after the shift. Returns (text, key) or None."""
+    x = next((x for x in q["res"] if x["stage"] == 2 and not x.get("old")), None)
+    if x is None:
+        return None
+    y = x["pools"][0]
+    return (f"{'🟢' if x['bull'] else '🔴'} {x['side']} confirmation: liquidity taken ({' + '.join(y['names'][:2])} {y['lvl']:,.2f}) and 15m MSS done at "
+            f"{x['need']:,.2f}, candle {x['shift'].strftime('%a %H:%M')} ET. You can think about the entry.", f"{x['side']} {x['shift']}")
+
+
 # ================================================================ CONCEPT BOARD: every concept of the list and what it says now
 def arrow(b):
     return f"<span class='{'up' if b else 'dn'}'>{'▲' if b else '▼'}</span>"
@@ -1455,7 +1677,7 @@ def board(L, frames, an, q, dol, bm, smts, smt_note, sb, now):
 
 
 # ================================================================ CHART
-def draw_chart(df, tf, L, A, dol, way, show_n, opts, sets):
+def draw_chart(df, tf, L, A, dol, way, show_n, opts, sets, wicks=(), conf=None):
     fig = go.Figure(go.Candlestick(x=df.index, open=df["open"], high=df["high"], low=df["low"], close=df["close"],
                                    increasing_line_color="#22c55e", decreasing_line_color="#ef4444",
                                    increasing_fillcolor="#22c55e", decreasing_fillcolor="#ef4444", name="XAU/USD"))
@@ -1540,6 +1762,42 @@ def draw_chart(df, tf, L, A, dol, way, show_n, opts, sets):
         if b >= y0 and a <= y1:
             box({"time": o["time"], "lo": a, "hi": b}, "rgba(212,175,55,0.10)", "rgba(212,175,55,0.6)")
             text(clip(o["time"]), b, "OTE 62-79%", "#d4af37")
+    if opts.get("wick"):                                       # one wick above and one below at most, so the chart stays clean
+        for bull in (False, True):
+            ws = [x for x in wicks if x["bull"] == bull]
+            for x in ws:                                       # just outside the page: make room for it
+                if x["lo"] > y1 and x["hi"] - y1 < .4 * rng:
+                    y1 = x["hi"] + .04 * rng
+                elif x["hi"] < y0 and y0 - x["lo"] < .4 * rng:
+                    y0 = x["lo"] - .04 * rng
+            seen = [x for x in ws if x["hi"] >= y0 and x["lo"] <= y1]
+            nm = "discount wick" if bull else "premium wick"
+            if not seen:
+                for x in sorted(ws, key=lambda x: wick_gap(x, p))[:1]:
+                    text(t_first, .01 if bull else .95, f"{'▼' if bull else '▲'} {x['tf']} {nm} {x['lo']:,.2f} – {x['hi']:,.2f} · off the chart",
+                         "#f87171", yref="paper")
+                continue
+            x = min(seen, key=lambda x: (wick_gap(x, p) > 0, list(WICK_TF).index(x["tf"])))
+            gap_px = 600 * (x["hi"] - x["lo"]) / 8 / (y1 - y0)
+            each = 1 if gap_px >= 11 else 2 if gap_px >= 5.5 else 4 if gap_px >= 2.8 else 8
+            for i, (f, v) in enumerate(x["lv"]):
+                if not y0 <= v <= y1:
+                    continue
+                c = "#ef4444" if i % 4 == 0 else "#3b82f6"
+                line(clip(x["time"]), x_end, v, c, 1.6 if i % 4 == 0 else 1)
+                if i % each == 0:
+                    text(x_end, v, f"{f:g}{' CE' if i == 4 else ''} · {v:,.2f}" + (f" · {x['tf']} {nm}" if i in (0, 4) else ""), c, "right", "middle",
+                         bgcolor="rgba(5,7,11,0.75)")
+    if opts.get("conf") and conf and tf in ("1m", "5m", "15m", "30m", "1h"):
+        for x in [x for x in conf["res"] if x["stage"] and not x.get("old")][:1]:       # the newest one only
+            c, y = "#22c55e" if x["bull"] else "#ef4444", x["pools"][0]
+            va = "top" if x["bull"] else "bottom"
+            if x["time"] >= t_first:
+                line(clip(y["time"] - step * 6), clip(x["time"] + step * 6), y["lvl"], "#d4af37", 2)
+                text(clip(x["time"]), x["ext"], f"✓ took {y['names'][0]}", "#d4af37", "center", va, 10)
+            if x["stage"] == 2 and x["shift"] >= t_first:
+                line(clip(x["from"]), clip(x["shift"]), x["need"], c, 2)
+                text(clip(x["shift"]), x["need"], f"<b>✓ 15m MSS · {x['side']} confirmed</b>", c, "right", "bottom" if x["bull"] else "top", 11)
     if opts["set"]:
         for x in [x for x in sets if x["state"] in ("ENTRY", "WAIT")][:1]:
             a = clip(x["shift"])
@@ -1593,7 +1851,8 @@ def main():
         tf = c1.radio("Timeframe", tfs, index=2, horizontal=True, key="tf", label_visibility="collapsed")
     show_n = c2.slider("Candles", 60, 280, 140, 20, label_visibility="collapsed")
     names = [("dol", "🎯 DOL", True), ("liq", "Liquidity", True), ("ms", "BOS / MSS", True), ("fvg", "FVG + CE", True),
-             ("blk", "Blocks", False), ("ote", "OTE", False), ("time", "Sessions + Macros", True), ("set", "Setup", True)]
+             ("blk", "Blocks", False), ("ote", "OTE", False), ("time", "Sessions + Macros", True), ("set", "Setup", True),
+             ("wick", "Wick levels", False), ("conf", "15m Confirm", False)]
     opts = {k: c.checkbox(nm, on, key="o_" + k) for c, (k, nm, on) in zip(st.columns(len(names)), names)}
 
     @st.fragment(run_every=REFRESH_SEC)
@@ -1622,6 +1881,17 @@ def main():
         L["smt"] = smts
         smt_note = f"{' and '.join(miss)} data not available right now" if miss else ""
         sets = make_setups(L, frames, an, arr, bm, dol, smts)
+        wicks, w_err = [], ""
+        if opts["wick"]:
+            try:
+                wicks = wick_list(frames, L["price"])
+            except Exception as e:
+                w_err = str(e)[:60]
+        conf, c_err = None, ""
+        try:                                                  # box and alert always; the button is only for the marks on the chart
+            conf = conf_find(frames, L)
+        except Exception as e:
+            c_err = str(e)[:60]
         way = heading(frames["5m"])
         pills = "".join(f"<span class='pill {'up' if v > 0 else 'dn' if v < 0 else ''}'>{t} {'▲ Bull' if v > 0 else '▼ Bear' if v < 0 else '• Neutral'}</span>"
                         for t, v in bm.items())
@@ -1649,6 +1919,12 @@ def main():
                         f"<div>{pills}</div></div>", unsafe_allow_html=True)
 
         banner()
+        al = conf_alert(conf) if conf else None
+        if al:
+            st.markdown(f"<div class='card' style='border:2px solid #d4af37;font-size:15px;font-weight:700'>{al[0]}</div>", unsafe_allow_html=True)
+            if st.session_state.get("conf_seen") != al[1]:    # pops up once for each new shift
+                st.session_state["conf_seen"] = al[1]
+                st.toast(al[0])
         left, right = st.columns([7, 3])
         with left:
             @st.fragment(run_every=CHART_SEC)
@@ -1658,19 +1934,32 @@ def main():
                     on, txt = feed().status()
                     st.markdown(f"<div class='mu'><b class='{'up' if on else 'gd'}'>● {txt}</b> · {tf} · {c_src} · last candle "
                                 f"{df.index[-1].strftime('%a %H:%M')} ET</div>", unsafe_allow_html=True)
-                    st.plotly_chart(draw_chart(df, tf, L, an[tf], dol, heading(gold("5m")[0]), show_n, opts, sets), use_container_width=True,
+                    st.plotly_chart(draw_chart(df, tf, L, an[tf], dol, heading(gold("5m")[0]), show_n, opts, sets, wicks, conf), use_container_width=True,
                                     config={"scrollZoom": True, "displaylogo": False}, key="chart")
                 except Exception as e:
                     st.markdown(f"<div class='card'>Chart not available right now ({str(e)[:80]})</div>", unsafe_allow_html=True)
 
             live_chart()
         with right:
+            try:
+                c_card = conf_card(conf, bm) if conf else ""
+            except Exception as e:
+                c_card, c_err = "", str(e)[:60]
+            st.markdown(c_card or f"<div class='card'><div class='h'>🔔 15m confirmation</div><div class='mu'>Not available right now ({c_err})</div></div>",
+                        unsafe_allow_html=True)
             full = [x for x in sets if x["stage"] == 3]
             part = [x for x in sets if x["stage"] < 3]
             st.markdown("<div class='card'><div class='h'>🎯 Setups · sweep → MSS → FVG → pullback</div>"
                         + ("".join(setup_card(x) for x in full) or "<div class='mu'>No complete setup right now.</div>") + "</div>", unsafe_allow_html=True)
             st.markdown("<div class='card'><div class='h'>⏳ Forming</div>"
                         + ("".join(setup_card(x) for x in part) or "<div class='mu'>Waiting for a sweep.</div>") + "</div>", unsafe_allow_html=True)
+            if opts["wick"]:
+                try:
+                    w_card = wick_card(wicks, sets, frames["15m"], L["price"]) if not w_err else ""
+                except Exception as e:
+                    w_card, w_err = "", str(e)[:60]
+                st.markdown(w_card or f"<div class='card'><div class='h'>📏 Wick levels</div><div class='mu'>Not available right now ({w_err})</div></div>",
+                            unsafe_allow_html=True)
         sb = silver_bullet(frames["5m"], an["5m"]["sw"], now)
         cards = board(L, frames, an, q, dol, bm, smts, smt_note, sb, now)
         for row in (cards[:3], cards[3:]):
